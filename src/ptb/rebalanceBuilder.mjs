@@ -6,7 +6,11 @@ import { SuiGrpcClient } from '@mysten/sui/grpc';
 import { normalizeStructTag } from '@mysten/sui/utils';
 import { SUI_CONFIG } from '../config.mjs';
 import { TURBOS_MAINNET_CONTRACTS } from '../services/turbos.mjs';
-import { computeCetusFlashSwapAndAddPlan, computeSingleSwapSlippageBounds } from '../strategy/rebalanceMath.mjs';
+import {
+  computeCetusFlashSwapAndAddPlan,
+  computeDepositLpAllocation,
+  computeSingleSwapSlippageBounds
+} from '../strategy/rebalanceMath.mjs';
 
 const isValidSuiObjectId = (id) => typeof id === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(id) && id.length >= 34;
 const U64_MAX = 18446744073709551615n;
@@ -478,7 +482,7 @@ export class RebalancePtbBuilder {
     const turbosPkg = this.contracts.PackageId;
     const positionType = this._resolvePositionStructType();
 
-    const swapSafetyBufferPct = 1.5;
+    const swapSafetyBufferPct = 2.0;
     const swapPlan = computeCetusFlashSwapAndAddPlan({
       rawCoinA,
       rawCoinB,
@@ -493,10 +497,16 @@ export class RebalancePtbBuilder {
 
     const rawPriceBPerA = Number(swapPlan.rawPriceBPerA || 0);
     const postSwapValueInB = Number(swapPlan.estimatedPostSwapA) * rawPriceBPerA + Number(swapPlan.estimatedPostSwapB);
-    const vaultPosInB = Number(vaultSnapshot.positionAmounts?.amountA || 0n) * rawPriceBPerA + Number(vaultSnapshot.positionAmounts?.amountB || 0n);
-    const vaultTvlInB = Number(vaultSnapshot.totalRawA) * rawPriceBPerA + Number(vaultSnapshot.totalRawB);
-    const lpShareOfVault = (vaultTvlInB > 0 && vaultPosInB > 0) ? Math.min(1, vaultPosInB / vaultTvlInB) : 1;
-    const expectedLpValueInB = postSwapValueInB * (1 - swapSafetyBufferPct / 100) * lpShareOfVault;
+    const {
+      vaultTvlInB,
+      effectiveLpFrac
+    } = computeDepositLpAllocation({
+      vaultSnapshot,
+      rawPriceBPerA,
+      safetyFactor: 0.96,
+      maxCap: 0.985
+    });
+    const expectedLpValueInB = postSwapValueInB * effectiveLpFrac;
     const totalSharesBig = BigInt(vaultSnapshot.totalShares || 0n);
 
     const sharesToMint =
@@ -534,17 +544,12 @@ export class RebalancePtbBuilder {
     });
 
     const deadline = BigInt(Date.now() + 180_000);
-    const [valA] = tx.moveCall({ target: '0x2::coin::value', typeArguments: [coinTypeA], arguments: [coinA] });
-    const [valB] = tx.moveCall({ target: '0x2::coin::value', typeArguments: [coinTypeB], arguments: [coinB] });
+    const desiredRawA = BigInt(Math.max(0, Math.floor(Number(swapPlan.estimatedPostSwapA) * effectiveLpFrac)));
+    const desiredRawB = BigInt(Math.max(0, Math.floor(Number(swapPlan.estimatedPostSwapB) * effectiveLpFrac)));
+    const lpDesiredA = tx.pure.u64(desiredRawA);
+    const lpDesiredB = tx.pure.u64(desiredRawB);
 
-    const lpDesiredA = lpShareOfVault < 0.999
-      ? tx.pure.u64(BigInt(Math.max(0, Math.floor(Number(swapPlan.estimatedPostSwapA) * lpShareOfVault * 0.985))))
-      : valA;
-    const lpDesiredB = lpShareOfVault < 0.999
-      ? tx.pure.u64(BigInt(Math.max(0, Math.floor(Number(swapPlan.estimatedPostSwapB) * lpShareOfVault * 0.985))))
-      : valB;
-
-    const minShares = BigInt(Math.max(1, Math.floor(Number(sharesToMint) * 0.97)));
+    const minShares = BigInt(Math.max(1, Math.floor(Number(sharesToMint) * 0.96)));
     const [newShare, leftCoinA, leftCoinB] = tx.moveCall({
       target: `${vaultCallPackageId}::vault::deposit_turbos_active`,
       typeArguments: [coinTypeA, coinTypeB, feeType],

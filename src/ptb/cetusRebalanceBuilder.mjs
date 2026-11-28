@@ -7,7 +7,11 @@ import { normalizeStructTag } from '@mysten/sui/utils';
 import { SUI_CONFIG } from '../config.mjs';
 import { CETUS_CONFIG } from '../services/cetus.mjs';
 import { VAULT_PACKAGE_CONFIG } from '../services/vaultContract.mjs';
-import { computeCetusFlashSwapAndAddPlan, computeSingleSwapSlippageBounds } from '../strategy/rebalanceMath.mjs';
+import {
+  computeCetusFlashSwapAndAddPlan,
+  computeDepositLpAllocation,
+  computeSingleSwapSlippageBounds
+} from '../strategy/rebalanceMath.mjs';
 
 /**
  * Converts a signed CLMM tick index into the unsigned 32-bit integer
@@ -726,11 +730,17 @@ export class CetusRebalancePtbBuilder {
 
     const rawPriceBPerA = Number(swapPlan.rawPriceBPerA || 0);
     const postSwapValueInB = Number(swapPlan.estimatedPostSwapA) * rawPriceBPerA + Number(swapPlan.estimatedPostSwapB);
-    const vaultPosInB = Number(vaultSnapshot.positionAmounts?.amountA || 0n) * rawPriceBPerA + Number(vaultSnapshot.positionAmounts?.amountB || 0n);
-    const vaultTvlInB = Number(vaultSnapshot.totalRawA) * rawPriceBPerA + Number(vaultSnapshot.totalRawB);
-    const lpShareOfVault = (vaultTvlInB > 0 && vaultPosInB > 0) ? Math.min(1, vaultPosInB / vaultTvlInB) : 1;
-    const effectiveRedeployFix = BigInt(Math.max(1, Math.floor(Number(swapPlan.redeployFixAmount) * lpShareOfVault)));
-    const expectedLpValueInB = postSwapValueInB * (1 - swapSafetyBufferPct / 100) * lpShareOfVault;
+    const {
+      vaultTvlInB,
+      effectiveLpFrac
+    } = computeDepositLpAllocation({
+      vaultSnapshot,
+      rawPriceBPerA,
+      safetyFactor: 0.96,
+      maxCap: 1.0
+    });
+    const effectiveRedeployFix = BigInt(Math.max(1, Math.floor(Number(swapPlan.redeployFixAmount) * effectiveLpFrac)));
+    const expectedLpValueInB = postSwapValueInB * (1 - swapSafetyBufferPct / 100) * effectiveLpFrac;
     const totalSharesBig = BigInt(vaultSnapshot.totalShares || 0n);
 
     const sharesToMint =

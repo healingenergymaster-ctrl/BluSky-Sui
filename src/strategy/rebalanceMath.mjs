@@ -725,5 +725,43 @@ export function computeSingleSwapSlippageBounds({
   };
 }
 
+/**
+ * Computes conservative LP allocation fraction so permissionless active deposits
+ * leave enough leftover CoinA and CoinB for Move `absorb_pro_rata_idle`.
+ */
+export function computeDepositLpAllocation({
+  vaultSnapshot,
+  rawPriceBPerA,
+  safetyFactor = 0.96,
+  maxCap = 0.985
+}) {
+  const posA = Number(vaultSnapshot?.positionAmounts?.amountA || 0n);
+  const posB = Number(vaultSnapshot?.positionAmounts?.amountB || 0n);
+  const idleA = Number(vaultSnapshot?.idleA || 0n);
+  const idleB = Number(vaultSnapshot?.idleB || 0n);
+  const totalRawA = Number(vaultSnapshot?.totalRawA || 0n);
+  const totalRawB = Number(vaultSnapshot?.totalRawB || 0n);
+
+  const price = Number(rawPriceBPerA || 0);
+  const vaultPosInB = posA * price + posB;
+  const vaultTvlInB = totalRawA * price + totalRawB;
+  const lpShareOfVault = (vaultTvlInB > 0 && vaultPosInB > 0)
+    ? Math.min(1, vaultPosInB / vaultTvlInB)
+    : 1;
+
+  const capA = (idleA > 0 && posA > 0) ? (posA / (posA + idleA)) * safetyFactor : 1;
+  const capB = (idleB > 0 && posB > 0) ? (posB / (posB + idleB)) * safetyFactor : 1;
+  const effectiveLpFrac = Math.max(0.05, Math.min(lpShareOfVault, capA, capB, maxCap));
+
+  return {
+    vaultPosInB,
+    vaultTvlInB,
+    lpShareOfVault,
+    capA,
+    capB,
+    effectiveLpFrac
+  };
+}
+
 
 
