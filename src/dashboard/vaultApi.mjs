@@ -119,8 +119,10 @@ export class VaultApiService {
 
     const netLpFeeApr = grossApr * (1 - performanceFeePct / 100);
     const apyMetrics = hedgingEnabled
-      ? computeMarketNeutralApy(netLpFeeApr, liveFunding.rate8h, 1.5)
+      ? computeMarketNeutralApy(netLpFeeApr, liveFunding.rate8h, 1.5, 0.5)
       : {
+          perpFundingApr: 0,
+          hedgeWeight: 0,
           annualizedFundingApr: 0,
           rehedgeChurnCostApr: 0,
           netMarketNeutralApy: Math.round(netLpFeeApr * 10) / 10
@@ -132,7 +134,12 @@ export class VaultApiService {
     const dailyProtocolRevenueUsd = annualProtocolRevenueUsd / 365;
     const spreadPct = Math.round((cetusGrossApr - turbosGrossApr) * 10) / 10;
 
-    const calcNet = (g) => Math.round((g * (1 - performanceFeePct / 100)) * 10) / 10;
+    const calcNet = (g) => {
+      const feeNet = g * (1 - performanceFeePct / 100);
+      return hedgingEnabled
+        ? computeMarketNeutralApy(feeNet, liveFunding.rate8h, 1.5, 0.5).netMarketNeutralApy
+        : Math.round(feeNet * 10) / 10;
+    };
     const cetus005Gross = cetusTightMetrics?.grossApr ?? cetusGrossApr;
     this.vaultApyCache.set('cetus005', { grossApr: cetus005Gross, ts: Date.now() });
     this.vaultApyCache.set('turbos005', { grossApr: turbosGrossApr, ts: Date.now() });
@@ -200,6 +207,11 @@ export class VaultApiService {
         feeApr: `${activeMetrics.feeApr ?? grossApr}%`,
         rewardApr: `${activeMetrics.rewardApr ?? 0}%`,
         bluefinFundingApr: hedgingEnabled ? `${apyMetrics.annualizedFundingApr >= 0 ? '+' : ''}${apyMetrics.annualizedFundingApr}%` : 'OFF (CLMM-Only)',
+        perpFundingApr: hedgingEnabled ? `${(apyMetrics.perpFundingApr ?? 0) >= 0 ? '+' : ''}${apyMetrics.perpFundingApr ?? 0}%` : 'OFF',
+        spot8hFundingApr: hedgingEnabled && liveFunding.spot8hAnnualizedApr !== null && liveFunding.spot8hAnnualizedApr !== undefined
+          ? `${liveFunding.spot8hAnnualizedApr >= 0 ? '+' : ''}${liveFunding.spot8hAnnualizedApr}%`
+          : null,
+        fundingWindowDays: hedgingEnabled ? (liveFunding.smoothingWindowDays || 90) : null,
         protocolFeeDeduction: `-${(grossApr * (performanceFeePct / 100)).toFixed(1)}%`,
         rehedgeChurnCost: hedgingEnabled ? `-${apyMetrics.rehedgeChurnCostApr}%` : '0.0%',
         netInvestorApy: `${apyMetrics.netMarketNeutralApy}%`,

@@ -140,24 +140,31 @@ export function calculatePerpMarginHealth(
 
 /**
  * Computes combined market-neutral portfolio returns and APY breakdown.
+ * Because a balanced SUI/USDC CLMM position only hedges its ~50% SUI inventory leg on perps,
+ * funding drag scales by `hedgeWeight` (default 0.50 of LP TVL).
  * 
  * @param {number} lpFeeApr e.g. 100 (100% APR from trading fees)
  * @param {number} fundingRate8h e.g. 0.0001 (+0.01% per 8h)
  * @param {number} rehedgeChurnCostApr Estimated re-hedge slippage cost (e.g. 1.5%)
+ * @param {number} hedgeWeight Fraction of vault TVL hedged via short perp (default 0.5 for 50/50 LP)
  */
-export function computeMarketNeutralApy(lpFeeApr = 100.0, fundingRate8h = 0.0001, rehedgeChurnCostApr = 1.5) {
+export function computeMarketNeutralApy(lpFeeApr = 100.0, fundingRate8h = 0.0001, rehedgeChurnCostApr = 1.5, hedgeWeight = 0.5) {
   // Annualize funding rate: 3 periods per day * 365 days = 1095 periods
   // If funding is positive (longs pay shorts), short position EARNS funding!
-  const fundingApr = fundingRate8h * 1095 * 100;
+  const perpFundingApr = fundingRate8h * 1095 * 100;
+  const clampedWeight = Math.max(0, Math.min(1, Number.isFinite(Number(hedgeWeight)) ? Number(hedgeWeight) : 0.5));
+  const weightedFundingApr = perpFundingApr * clampedWeight;
   
   // Net annualized return:
-  // Fee APR + Funding APR (or - Funding APR if negative) - Rehedge Churn
-  const netAnnualizedApy = lpFeeApr + fundingApr - rehedgeChurnCostApr;
+  // Fee APR + weighted Funding APR (or - Funding APR if negative) - Rehedge Churn
+  const netAnnualizedApy = lpFeeApr + weightedFundingApr - rehedgeChurnCostApr;
 
   return {
     clmmFeeApr: lpFeeApr,
     fundingApr8hPct: fundingRate8h * 100,
-    annualizedFundingApr: Math.round(fundingApr * 10) / 10,
+    perpFundingApr: Math.round(perpFundingApr * 10) / 10,
+    hedgeWeight: clampedWeight,
+    annualizedFundingApr: Math.round(weightedFundingApr * 10) / 10,
     rehedgeChurnCostApr,
     netMarketNeutralApy: Math.round(netAnnualizedApy * 10) / 10,
     isFundingYielding: fundingRate8h >= 0

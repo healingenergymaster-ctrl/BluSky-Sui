@@ -1653,9 +1653,14 @@
         const rewPart = parseFloat(data.vault.apy.rewardApr || 0) > 0
           ? `${data.vault.apy.feeApr} Fees + ${data.vault.apy.rewardApr} Rewards`
           : `${data.vault.apy.grossTradingApr} CLMM Fees`;
-        document.getElementById('valApySub').textContent = data.hedging?.enabled === false
+        const winDays = data.vault.apy.fundingWindowDays || 90;
+        const apySubEl = document.getElementById('valApySub');
+        apySubEl.textContent = data.hedging?.enabled === false
           ? `${rewPart} · Hedging OFF · -10% Fee`
-          : `${rewPart} + ${data.vault.apy.bluefinFundingApr} Funding - 10% Fee`;
+          : `${rewPart} · ${data.vault.apy.bluefinFundingApr} Hedge (${winDays}d Avg) - 10% Fee`;
+        apySubEl.title = data.hedging?.enabled === false
+          ? ''
+          : `Bluefin SUI-PERP ${winDays}d avg funding: ${data.vault.apy.perpFundingApr || data.vault.apy.bluefinFundingApr} (50% LP hedge weight -> ${data.vault.apy.bluefinFundingApr}; live 8h: ${data.vault.apy.spot8hFundingApr || '--'})`;
       }
       if (document.getElementById('clmmPanelTitle') && data.clmm) {
         const icon = data.vault?.dex === 'turbos' ? '🌀' : '🎯';
@@ -1805,16 +1810,20 @@
 
       if (document.getElementById('valFundingRate')) {
         const fApr = Number(data.hedging.annualizedFundingApr || 0);
+        const vImpact = Number(data.hedging.vaultFundingImpactApr ?? (fApr * 0.5));
+        const winDays = data.hedging.fundingWindowDays || 90;
+        const spot8h = data.hedging.spot8hFundingApr;
         const fEl = document.getElementById('valFundingRate');
         fEl.textContent = isHedgingOn
-          ? `${fApr >= 0 ? '+' : ''}${fApr.toFixed(1)}% APR`
+          ? `${fApr >= 0 ? '+' : ''}${fApr.toFixed(1)}% (${winDays}d Avg)`
           : 'DISABLED';
         fEl.style.color = !isHedgingOn ? 'var(--text-muted)' : (fApr >= 0 ? 'var(--green)' : 'var(--amber)');
         const fSub = document.getElementById('valFundingSub');
         if (fSub) {
+          const spotNote = spot8h !== undefined && spot8h !== null ? ` · 8h Live: ${spot8h >= 0 ? '+' : ''}${Number(spot8h).toFixed(1)}%` : '';
           fSub.textContent = !isHedgingOn
             ? 'Hedging Disabled'
-            : (fApr >= 0 ? '1h Settled · Earned by Shorts from Longs' : '1h Settled · Paid by Shorts to Longs');
+            : `Vault Impact: ${vImpact >= 0 ? '+' : ''}${vImpact.toFixed(1)}% (50% Hedge)${spotNote}`;
         }
       }
       if (document.getElementById('hedgeDescription')) {

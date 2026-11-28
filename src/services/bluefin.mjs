@@ -27,6 +27,40 @@ const DEFAULT_BLUEFIN_API_HOST = SUI_CONFIG.isTestnet
 
 let _fundingCache = null;
 let _fundingCacheAt = 0;
+const _fundingHistoryCache = new Map();
+const FUNDING_HISTORY_CACHE_TTL_MS = 15 * 60 * 1000;
+
+async function fetchLongHorizonFundingHistory(symbol, targetHours = 2160) {
+  const cached = _fundingHistoryCache.get(symbol);
+  if (cached && Date.now() - cached.fetchedAt < FUNDING_HISTORY_CACHE_TTL_MS) {
+    return cached.rates1h;
+  }
+
+  const allRates = [];
+  let endTimeAtMillis = null;
+  for (let page = 0; page < 3; page++) {
+    const qSym = encodeURIComponent(symbol);
+    const qs = `/v1/exchange/fundingRateHistory?symbol=${qSym}&limit=1000` +
+      (endTimeAtMillis ? `&endTimeAtMillis=${endTimeAtMillis}` : '');
+    const res = await fetchBluefinJson(qs, 5000).catch(() => null);
+    const arr = Array.isArray(res?.data) ? res.data : [];
+    if (arr.length === 0) break;
+    for (const row of arr) {
+      if (row?.fundingRateE9 !== undefined) {
+        allRates.push(parseE9(row.fundingRateE9));
+      }
+    }
+    const oldest = Number(arr[arr.length - 1]?.fundingTimeAtMillis);
+    if (!Number.isFinite(oldest) || allRates.length >= targetHours || arr.length < 1000) break;
+    endTimeAtMillis = oldest - 1;
+  }
+
+  const trimmed = allRates.slice(0, targetHours);
+  if (trimmed.length > 0) {
+    _fundingHistoryCache.set(symbol, { rates1h: trimmed, fetchedAt: Date.now() });
+  }
+  return trimmed;
+}
 
 async function fetchBluefinJson(pathname, timeoutMs = 8000) {
   const res = await fetch(`${DEFAULT_BLUEFIN_API_HOST}${pathname}`, {
@@ -85,40 +119,55 @@ export async function fetchLivePerpFundingRate(symbol = SUI_CONFIG.hedging.marke
 
   try {
     const qSym = encodeURIComponent(symbol);
-    const [tickerRes, fundingRes] = await Promise.all([
+    const [tickerRes, histRates1h] = await Promise.all([
       fetchBluefinJson(`/v1/exchange/ticker?symbol=${qSym}`, 10000),
-      fetchBluefinJson(`/v1/exchange/fundingRateHistory?symbol=${qSym}&limit=8`, 10000).catch(() => null)
+      fetchLongHorizonFundingHistory(symbol, 2160).catch(() => [])
     ]);
 
     const ticker = tickerRes?.ok ? tickerRes.data : null;
     if (ticker) {
-      const histArr = Array.isArray(fundingRes?.data) ? fundingRes.data : [];
-      const histRates1h = histArr
-        .map((h) => (h?.fundingRateE9 !== undefined ? parseE9(h.fundingRateE9) : null))
-        .filter((v) => v !== null);
+      const avgOf = (slice) => (slice.length > 0 ? slice.reduce((s, r) => s + r, 0) / slice.length : null);
+      const toApr = (rate1hVal) => (rate1hVal !== null && rate1hVal !== undefined
+        ? Math.round((rate1hVal * 24 * 365 * 100) * 10) / 10
+        : null);
+
       const lastRate1h = histRates1h.length > 0
         ? histRates1h[0]
         : parseE9(ticker.lastFundingRateE9 ?? 0);
-      const histAvg8h = histRates1h.length > 0
-        ? histRates1h.reduce((sum, r) => sum + r, 0) / histRates1h.length
-        : null;
-
-      // Bluefin Pro settles funding hourly; prefer the 8h rolling average hourly rate
-      // (avgFundingRate8hrE9) over the single latest 1h print to smooth short-lived spikes.
-      const rate1h = ticker.avgFundingRate8hrE9 !== undefined && ticker.avgFundingRate8hrE9 !== null
+      const avg8hRate1h = ticker.avgFundingRate8hrE9 !== undefined && ticker.avgFundingRate8hrE9 !== null
         ? parseE9(ticker.avgFundingRate8hrE9)
-        : (histAvg8h !== null ? histAvg8h : lastRate1h);
+        : (avgOf(histRates1h.slice(0, 8)) ?? lastRate1h);
+      const avg7dRate1h = avgOf(histRates1h.slice(0, 168));
+      const avg30dRate1h = avgOf(histRates1h.slice(0, 720));
+      const avg60dRate1h = avgOf(histRates1h.slice(0, 1440));
+      const avg90dRate1h = avgOf(histRates1h.slice(0, 2160));
+
+      // Smooth perp funding over the longest available window (up to 90d / 2,160h) so short-term
+      // volatility spikes (which over-annualize at 8,760x) do not distort long-horizon LP APY.
+      const smoothedRate1h = histRates1h.length >= 24
+        ? (avg90dRate1h ?? avg60dRate1h ?? avg30dRate1h ?? avg8hRate1h)
+        : avg8hRate1h;
+      const smoothingSampleHours = histRates1h.length >= 24 ? histRates1h.length : 8;
+      const smoothingWindowDays = Math.max(1, Math.round(smoothingSampleHours / 24));
 
       // Equivalent 8h cumulative rate so existing 1095-period APR math stays exact (rate1h * 8 * 1095 == rate1h * 8760)
+      const rate1h = smoothedRate1h;
       const rate8h = rate1h * 8;
-      const annualizedApr = Math.round((rate1h * 24 * 365 * 100) * 10) / 10;
+      const annualizedApr = toApr(rate1h);
 
       const result = {
         market: symbol,
         rate1h,
         rate1hPct: Number((rate1h * 100).toFixed(5)),
         lastRate1hPct: Number((lastRate1h * 100).toFixed(5)),
-        lastFundingAnnualizedApr: Math.round((lastRate1h * 24 * 365 * 100) * 10) / 10,
+        lastFundingAnnualizedApr: toApr(lastRate1h),
+        spot8hAnnualizedApr: toApr(avg8hRate1h),
+        avg7dAnnualizedApr: toApr(avg7dRate1h),
+        avg30dAnnualizedApr: toApr(avg30dRate1h),
+        avg60dAnnualizedApr: toApr(avg60dRate1h),
+        avg90dAnnualizedApr: toApr(avg90dRate1h),
+        smoothingWindowDays,
+        smoothingSampleHours,
         rate8h,
         rate8hPct: Number((rate8h * 100).toFixed(4)),
         avgFundingRate8hrPct: Number((parseE9(ticker.avgFundingRate8hrE9) * 100).toFixed(5)),
@@ -133,7 +182,7 @@ export async function fetchLivePerpFundingRate(symbol = SUI_CONFIG.hedging.marke
         volume24hUsd: parseE9(ticker.quoteVolume24hrE9),
         nextFundingTimeAtMillis: ticker.nextFundingTimeAtMillis || null,
         isLive: true,
-        source: 'Bluefin Pro API (Sui Mainnet)'
+        source: `Bluefin Pro API (${smoothingWindowDays}d Avg)`
       };
       _fundingCache = result;
       _fundingCacheAt = Date.now();
