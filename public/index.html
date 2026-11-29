@@ -880,7 +880,7 @@
           <div class="portfolio-stat">
             <div class="portfolio-stat-title">Accrued Yield</div>
             <div class="portfolio-stat-val" id="portYield" style="color: var(--green);">+$35.70</div>
-            <div style="font-size: 11px; color: var(--green); margin-top: 2px;">Compounded in NAV</div>
+            <div id="portYieldSub" style="font-size: 11px; color: var(--green); margin-top: 2px;">Compounded in NAV</div>
           </div>
         </div>
       </div>
@@ -1093,12 +1093,12 @@
                 <strong style="color: var(--cyan);" id="previewDepositApy">107.6%</strong>
               </div>
               <div class="calc-row">
-                <span style="color: var(--text-muted);">Est. Monthly Cash Flow:</span>
-                <strong style="color: var(--green);" id="previewMonthly">$89.67 / mo</strong>
+                <span id="lblDepositMonthly" style="color: var(--text-muted);">Est. Monthly (on $1.00 Deposit):</span>
+                <strong style="color: var(--green);" id="previewMonthly">$0.00 / mo</strong>
               </div>
               <div class="calc-row">
-                <span style="color: var(--text-muted);">Est. Annual Yield:</span>
-                <strong style="color: var(--green);" id="previewAnnual">$1,076.00 / yr</strong>
+                <span id="lblDepositAnnual" style="color: var(--text-muted);">Est. Annual (on $1.00 Deposit):</span>
+                <strong style="color: var(--green);" id="previewAnnual">$0.00 / yr</strong>
               </div>
               <div class="calc-row">
                 <span style="color: var(--text-muted);">Capital Deployment:</span>
@@ -1146,11 +1146,15 @@
             <div class="calc-results">
               <div class="calc-row">
                 <span style="color: var(--text-muted);">Total Redemption Value:</span>
-                <strong id="previewWithdrawUsd" style="color: #ffffff;">$1,000.00 USD</strong>
+                <strong id="previewWithdrawUsd" style="color: #ffffff;">$0.00 USD</strong>
               </div>
               <div class="calc-row">
                 <span style="color: var(--text-muted);">Est. Redemption Split:</span>
-                <span id="previewWithdrawSplit" style="color: var(--green); font-size: 12px; font-weight: 600;">$500.00 USDC + 558.65 SUI</span>
+                <span id="previewWithdrawSplit" style="color: var(--green); font-size: 12px; font-weight: 600;">$0.0000 USDC + 0.0000 SUI</span>
+              </div>
+              <div class="calc-row">
+                <span style="color: var(--text-muted);">Yield Foregone on Exit:</span>
+                <span id="previewWithdrawYieldImpact" style="font-size: 12px; color: var(--text-muted);">$0.00 / mo ($0.00 / yr)</span>
               </div>
               <div class="calc-row">
                 <span style="color: var(--text-muted);">Exit Fee:</span>
@@ -1158,7 +1162,7 @@
               </div>
               <div class="calc-row">
                 <span style="color: var(--text-muted);">Remaining VaultShares:</span>
-                <strong id="previewRemainingShares" style="color: var(--text-muted);">4,000.00 Shares</strong>
+                <strong id="previewRemainingShares" style="color: var(--text-muted);">0 Shares</strong>
               </div>
             </div>
 
@@ -1272,6 +1276,7 @@
     }
     let currentNetApyRate = 1.076;
     let currentSharePrice = 1.0000;
+    let currentVaultTvlUsd = 0;
     let currentSpotPrice = 0.8950;
     let currentExecutionMode = 'DRY_RUN';
     let currentNetwork = 'mainnet';
@@ -1552,6 +1557,7 @@
 
       currentSpotPrice = data.currentPrice || 0.895;
       currentSharePrice = data.vault.sharePriceUsd || 1.0;
+      currentVaultTvlUsd = Number(data.vault?.tvlUsd || 0);
       currentExecutionMode = data.executionMode || 'DRY_RUN';
       currentNetwork = data.network || 'mainnet';
       isLiveVault = Boolean(data.vault?.isLiveVault);
@@ -1656,7 +1662,7 @@
         }
       }
       document.getElementById('valNetApy').textContent = data.vault.apy.netInvestorApy;
-      document.getElementById('valSharePrice').textContent = '$' + currentSharePrice.toFixed(4);
+      document.getElementById('valSharePrice').textContent = '$' + currentSharePrice.toFixed(currentSharePrice < 0.1 ? 6 : 4);
       if (document.getElementById('lblShareUnit') && data.vault.sharePriceUnit) {
         document.getElementById('lblShareUnit').textContent = data.vault.sharePriceUnit;
       }
@@ -1996,6 +2002,12 @@
         document.getElementById('portPoolShare').textContent = `${pos.shareOfPoolPct.toFixed(1)}% of Vault`;
         document.getElementById('portInitial').textContent = '$' + pos.initialDepositUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         document.getElementById('portYield').textContent = '+$' + pos.accruedYieldUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const portSub = document.getElementById('portYieldSub');
+        if (portSub) {
+          const posAnnual = Number(pos.currentValuationUsd || 0) * currentNetApyRate;
+          const posMonthly = posAnnual / 12;
+          portSub.textContent = `Est. ~$${posMonthly.toFixed(2)} / mo · ~$${posAnnual.toFixed(2)} / yr`;
+        }
       } else {
         userShares = 0;
         document.getElementById('portValuation').textContent = '$0.00';
@@ -2003,6 +2015,8 @@
         document.getElementById('portPoolShare').textContent = '0.0% of Vault';
         document.getElementById('portInitial').textContent = '$0.00';
         document.getElementById('portYield').textContent = '+$0.00';
+        const portSub = document.getElementById('portYieldSub');
+        if (portSub) portSub.textContent = 'Compounded in NAV';
       }
 
       document.getElementById('withdrawAvailLabel').textContent = `Available: ${userShares.toLocaleString(undefined, { maximumFractionDigits: isLiveVault ? 0 : 2 })} Shares`;
@@ -2086,15 +2100,22 @@
     function updateDepositPreview() {
       const amount = parseFloat(document.getElementById('depositInput').value || 0);
       const sharePrice = currentSharePrice || 1.0;
-      const sharesToReceive = isLiveVault
-        ? Math.floor((amount / sharePrice) * 1e6)
-        : (amount / sharePrice);
+      const totalVaultSharesNum = Number(currentVaultAllocation?.totalShares || 0);
+      const sharesToReceive = (isLiveVault && currentVaultTvlUsd > 0 && totalVaultSharesNum > 0)
+        ? Math.floor((amount / currentVaultTvlUsd) * totalVaultSharesNum)
+        : (isLiveVault ? Math.floor((amount / sharePrice) * 1e6) : (amount / sharePrice));
       const apy = currentNetApyRate;
       const annual = amount * apy;
       const monthly = annual / 12;
 
+      const amtTag = '$' + (Number.isFinite(amount) ? amount : 0).toFixed(2);
+      const lblM = document.getElementById('lblDepositMonthly');
+      const lblA = document.getElementById('lblDepositAnnual');
+      if (lblM) lblM.textContent = `Est. Monthly (on ${amtTag} Deposit):`;
+      if (lblA) lblA.textContent = `Est. Annual (on ${amtTag} Deposit):`;
+
       document.getElementById('previewDepositShares').textContent = sharesToReceive.toLocaleString(undefined, { maximumFractionDigits: isLiveVault ? 0 : 2 }) + ' Shares';
-      document.getElementById('previewSharePrice').textContent = '$' + sharePrice.toFixed(4) + (isLiveVault ? ' / 1M' : '');
+      document.getElementById('previewSharePrice').textContent = '$' + sharePrice.toFixed(sharePrice < 0.1 ? 6 : 4) + (isLiveVault ? ' / 1M' : '');
       document.getElementById('previewDepositApy').textContent = (apy * 100).toFixed(1) + '%';
       document.getElementById('previewMonthly').textContent = '$' + monthly.toFixed(2) + ' / mo';
       document.getElementById('previewAnnual').textContent = '$' + annual.toFixed(2) + ' / yr';
@@ -2346,11 +2367,19 @@
         totalUsd = usdcPart + suiPart * currentSpotPrice;
       }
       const remaining = Math.max(0, userShares - shares);
+      const annualForegone = totalUsd * currentNetApyRate;
+      const monthlyForegone = annualForegone / 12;
 
       document.getElementById('previewWithdrawUsd').textContent = '$' + totalUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 }) + ' USD';
       document.getElementById('previewWithdrawSplit').textContent = withdrawExitInUsdc
         ? `~$${(totalUsd * 0.998).toFixed(4)} USDC (100% USDC Auto-Swap)`
         : `$${usdcPart.toFixed(4)} USDC + ${suiPart.toFixed(4)} SUI`;
+      const wdYieldEl = document.getElementById('previewWithdrawYieldImpact');
+      if (wdYieldEl) {
+        wdYieldEl.textContent = totalUsd > 0
+          ? `-$${monthlyForegone.toFixed(2)} / mo (-$${annualForegone.toFixed(2)} / yr)`
+          : '$0.00 / mo ($0.00 / yr)';
+      }
       document.getElementById('previewRemainingShares').textContent = remaining.toLocaleString(undefined, { maximumFractionDigits: isLiveVault ? 0 : 2 }) + ' Shares';
     }
 

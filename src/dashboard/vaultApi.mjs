@@ -102,9 +102,12 @@ export class VaultApiService {
       : vaultState.totalValUsd;
     const tvlUsd = Math.round(rawTvlUsd * 10000) / 10000;
     const totalShares = vaultSnapshot ? Number(vaultSnapshot.totalShares || 0n) : vaultState.totalShares;
-    const sharePriceUsd = vaultSnapshot
-      ? (totalShares > 0 ? Math.round((rawTvlUsd / (totalShares / 1e6)) * 10000) / 10000 : 1.0)
+    const rawSharePriceUsd = vaultSnapshot
+      ? (totalShares > 0 ? (rawTvlUsd / (totalShares / 1e6)) : 1.0)
       : vaultState.sharePriceUsd;
+    const sharePriceUsd = rawSharePriceUsd < 0.1
+      ? Math.round(rawSharePriceUsd * 1_000_000) / 1_000_000
+      : Math.round(rawSharePriceUsd * 10000) / 10000;
     const performanceFeePct = vaultSnapshot ? (vaultSnapshot.feeRateBps || 1000) / 100 : vaultState.performanceFeePct;
     const feeTreasury = vaultSnapshot ? vaultSnapshot.feeTreasury : vaultState.feeTreasury;
 
