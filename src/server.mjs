@@ -378,8 +378,13 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
   const posNftId = vaultSnapshot?.positionNftId || `0x_${vaultConfig.dex}_active_vault_position`;
   const hasLivePos = Boolean(vaultSnapshot?.positionNftId && currentScenario === 'normal');
 
-  // 1. Run CLMM analysis (reusing preloaded pool/position), accrued fees, and user share lookup in parallel
-  const [clmmAnalysis, liveFees, userPosition] = await Promise.all([
+  const catalog = getVaultCatalog();
+  const siblingVaults = (currentScenario === 'normal' && SUI_CONFIG.executionMode === 'LIVE')
+    ? Object.values(catalog).filter((v) => v?.objectId && v.key !== vaultConfig.key && /^0x[0-9a-fA-F]{32,64}$/.test(v.objectId))
+    : [];
+
+  // 1. Run CLMM analysis (reusing preloaded pool/position), sibling vault snapshots, accrued fees, recent Bluefin fills, and user share lookup in parallel
+  const [clmmAnalysis, liveFees, userPosition, siblingSnapshots, recentBluefinFills] = await Promise.all([
     dexService.analyzePosition(
       targetPoolId,
       posLowerTick,
@@ -397,7 +402,15 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
           vaultSnapshot.position
         )
       : Promise.resolve(null),
-    userAddress ? vaultApi.getUserPosition(userAddress, simPrice, vaultSnapshot) : Promise.resolve(null)
+    userAddress ? vaultApi.getUserPosition(userAddress, simPrice, vaultSnapshot) : Promise.resolve(null),
+    Promise.all(siblingVaults.map(async (vCfg) => {
+      const sDex = vCfg.dex === 'turbos' ? turbosService : defaultCetusService;
+      const snap = await sDex.getVaultSnapshot(vCfg.objectId).catch(() => null);
+      return { vCfg, snap };
+    })),
+    SUI_CONFIG.executionMode === 'LIVE'
+      ? hedgingEngine.bluefinService.getRecentTrades(5).catch(() => [])
+      : Promise.resolve([])
   ]);
 
   if (hasLivePos) {
@@ -434,7 +447,33 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
     hedgingEnabled: hedgingActive
   });
 
-  // 3. Hedging Evaluation (real Bluefin Pro telemetry + live/simulated hedge status)
+  // 3. Hedging Evaluation (combine all live vaults when on Mainnet normal state so account-wide Bluefin short matches combined spot SUI)
+  const activeVaultBreakdown = [];
+  if (vaultSnapshot) {
+    activeVaultBreakdown.push({
+      key: vaultConfig.key,
+      label: vaultConfig.shortLabel || vaultConfig.key,
+      spotSui: Math.round(Number(vaultSnapshot.totalSui || 0) * 10000) / 10000,
+      usdcHeld: Math.round(Number(vaultSnapshot.totalUsdc || 0) * 10000) / 10000
+    });
+  }
+  for (const sib of (siblingSnapshots || [])) {
+    if (!sib?.snap) continue;
+    activeVaultBreakdown.push({
+      key: sib.vCfg.key,
+      label: sib.vCfg.shortLabel || sib.vCfg.key,
+      spotSui: Math.round(Number(sib.snap.totalSui || 0) * 10000) / 10000,
+      usdcHeld: Math.round(Number(sib.snap.totalUsdc || 0) * 10000) / 10000
+    });
+  }
+  const useCombinedHedgeView = currentScenario === 'normal' && activeVaultBreakdown.length > 0;
+  const combinedSpotDeltaSui = useCombinedHedgeView
+    ? activeVaultBreakdown.reduce((sum, b) => sum + b.spotSui, 0)
+    : (vaultSnapshot ? vaultSnapshot.totalSui : undefined);
+  const combinedUsdcHeld = useCombinedHedgeView
+    ? activeVaultBreakdown.reduce((sum, b) => sum + b.usdcHeld, 0)
+    : (vaultSnapshot ? vaultSnapshot.totalUsdc : undefined);
+
   let hedgingState;
   if (hedgingActive) {
     const isSimulatedScenario = currentScenario === 'hedge';
@@ -442,10 +481,11 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
       ? new HedgingEngine({ turbosService, forceVirtual: true, initialShortSizeSui: Math.max(10, Math.round((vaultSnapshot?.totalSui || 371.729) * 1000) / 1000) })
       : hedgingEngine;
     const hedgeReport = await activeEngine.evaluateAndHedge(clmmAnalysis, simPrice, {
-      spotDeltaSui: vaultSnapshot ? vaultSnapshot.totalSui : undefined,
-      usdcHeld: vaultSnapshot ? vaultSnapshot.totalUsdc : undefined,
+      spotDeltaSui: combinedSpotDeltaSui,
+      usdcHeld: combinedUsdcHeld,
       grossApr: parseFloat(vaultSummary.apy.grossTradingApr) || undefined,
-      executeOrders: isSimulatedScenario
+      executeOrders: isSimulatedScenario,
+      vaultBreakdown: activeVaultBreakdown.length > 0 ? activeVaultBreakdown : null
     });
     hedgingState = {
       enabled: true,
@@ -476,10 +516,12 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
       liquidationPrice: hedgeReport.perpStatus.marginHealth?.liquidationPrice || 0,
       liquidationBufferPct: hedgeReport.perpStatus.marginHealth?.safetyMarginToLiqPct || 0,
       hedgeCapacity: hedgeReport.hedgeCapacity || null,
+      vaultBreakdown: hedgeReport.vaultBreakdown || null,
+      recentFills: recentBluefinFills || [],
       netApy: hedgeReport.apyBreakdown.netMarketNeutralApy
     };
   } else {
-    const spotSui = vaultSnapshot ? vaultSnapshot.totalSui : 0;
+    const spotSui = combinedSpotDeltaSui ?? (vaultSnapshot ? vaultSnapshot.totalSui : 0);
     const spotUsd = Math.round(spotSui * simPrice * 10000) / 10000;
     const [shadowPerp, shadowFunding] = await Promise.all([
       hedgingEngine.bluefinService.getPerpPosition(simPrice).catch(() => null),
@@ -513,6 +555,8 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
       fundingSource: shadowFunding?.source || 'Bluefin Pro API',
       liquidationPrice: shadowPerp?.marginHealth?.liquidationPrice || 0,
       liquidationBufferPct: shadowPerp?.marginHealth?.safetyMarginToLiqPct || 0,
+      vaultBreakdown: activeVaultBreakdown.length > 0 ? activeVaultBreakdown : null,
+      recentFills: recentBluefinFills || [],
       netApy: parseFloat(vaultSummary.apy.netInvestorApy) || 0
     };
   }

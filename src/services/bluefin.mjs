@@ -235,6 +235,8 @@ export class BluefinService {
     this._initPromise = null;
     this._marketRulesCache = null;
     this._marketRulesFetchedAt = 0;
+    this._recentTradesCache = null;
+    this._recentTradesFetchedAt = 0;
 
     // Virtual Perpetual Account State (used when EXECUTION_MODE=DRY_RUN or forceVirtual=true)
     this.account = {
@@ -520,6 +522,45 @@ export class BluefinService {
   }
 
   /**
+   * Fetches recent live SUI-PERP trade fills from Bluefin Pro (cached 20s).
+   */
+  async getRecentTrades(limit = 5) {
+    if (!this.useLiveExchange) return [];
+    if (this._recentTradesCache && Date.now() - this._recentTradesFetchedAt < 20_000) {
+      return this._recentTradesCache.slice(0, limit);
+    }
+    try {
+      const sdk = await this._ensureAuthenticatedSdk();
+      const res = await sdk.accountDataApi.getAccountTrades(this.market, undefined, undefined, Math.max(limit, 5));
+      const rows = Array.isArray(res?.data) ? res.data : (Array.isArray(res) ? res : []);
+      const mapped = rows.map((t) => {
+        const qtySui = parseE9(t.quantityE9);
+        const priceUsd = parseE9(t.priceE9);
+        const notionalUsd = parseE9(t.quoteQuantityE9) || (qtySui * priceUsd);
+        const tsMs = Number(t.executedAtMillis || 0);
+        return {
+          id: t.id || t.orderHash || `${tsMs}`,
+          clientOrderId: t.clientOrderId || null,
+          side: t.side || t.positionSide || 'SHORT',
+          positionSide: t.positionSide || 'SHORT',
+          qtySui: Math.round(qtySui * 1000) / 1000,
+          priceUsd: Math.round(priceUsd * 10000) / 10000,
+          notionalUsd: Math.round(notionalUsd * 100) / 100,
+          feeUsdc: Math.round(parseE9(t.tradingFeeE9) * 10000) / 10000,
+          realizedPnlUsd: Math.round(parseE9(t.realizedPnlE9) * 10000) / 10000,
+          executedAtMillis: tsMs,
+          executedAtIso: tsMs > 0 ? new Date(tsMs).toISOString() : null
+        };
+      });
+      this._recentTradesCache = mapped;
+      this._recentTradesFetchedAt = Date.now();
+      return mapped.slice(0, limit);
+    } catch {
+      return this._recentTradesCache ? this._recentTradesCache.slice(0, limit) : [];
+    }
+  }
+
+  /**
    * Adjusts the perpetual short hedge position to match target spot delta.
    * Executes real signed Bluefin Pro Market orders when EXECUTION_MODE=LIVE,
    * or updates the in-memory virtual simulator in DRY_RUN / forceVirtual mode.
@@ -651,6 +692,7 @@ export class BluefinService {
       expiresAtMillis: Date.now() + 60_000
     });
 
+    this._recentTradesCache = null;
     const refreshed = await this.getPerpPosition(currentPrice);
     const limitNote = useIocLimit ? ` IOC@${boundedPrice.toFixed(4)}` : '';
     const description = isReduce
