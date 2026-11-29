@@ -222,10 +222,19 @@
       margin-bottom: 32px;
     }
 
-    @media (max-width: 1040px) {
+    @media (max-width: 1040px), (hover: none) and (pointer: coarse) {
       .dashboard-layout {
         grid-template-columns: 1fr;
+        gap: 0;
       }
+      .dashboard-col {
+        display: contents;
+      }
+      #actionPanel { order: 1; }
+      #clmmPanel { order: 2; }
+      #hedgingPanel { order: 3; }
+      #auditFeedPanel { order: 4; }
+      #stressTestPanel { order: 5; }
     }
 
     .panel {
@@ -889,9 +898,9 @@
     <!-- Main Layout -->
     <div class="dashboard-layout">
       <!-- Left Column: CLMM & Hedging Core -->
-      <div>
+      <div class="dashboard-col">
         <!-- CLMM Position Health Panel -->
-        <div class="panel">
+        <div class="panel" id="clmmPanel">
           <div class="panel-header">
             <div>
               <div class="panel-title" id="clmmPanelTitle">🎯 Active CLMM Range Monitor</div>
@@ -958,7 +967,7 @@
         </div>
 
         <!-- Delta-Neutral Hedging Layer Panel -->
-        <div class="panel">
+        <div class="panel" id="hedgingPanel">
           <div class="panel-header">
             <div class="panel-title">🛡️ Bluefin Perps Delta-Neutral Hedging</div>
             <div class="badge" id="hedgeBadge" style="background: rgba(34, 211, 238, 0.15); color: var(--cyan); border: 1px solid rgba(34, 211, 238, 0.3);">
@@ -1018,7 +1027,7 @@
         </div>
 
         <!-- Interactive Market Stress Test Controls -->
-        <div class="panel">
+        <div class="panel" id="stressTestPanel">
           <div class="panel-header">
             <div class="panel-title">🧪 Live Market Stress-Test Simulation Controls</div>
             <span style="font-size: 12px; color: var(--text-muted);">Test automated agent responses</span>
@@ -1042,9 +1051,9 @@
       </div>
 
       <!-- Right Column: Vault Actions & Audit Feed -->
-      <div>
+      <div class="dashboard-col">
         <!-- Interactive Vault Actions Panel (Deposit, Withdraw, Compounding) -->
-        <div class="panel">
+        <div class="panel" id="actionPanel">
           <!-- Action feedback banner -->
           <div id="actionNotice" class="action-notice"></div>
 
@@ -1200,7 +1209,7 @@
         </div>
 
         <!-- Recent Events Feed -->
-        <div class="panel">
+        <div class="panel" id="auditFeedPanel">
           <div class="panel-header">
             <div class="panel-title">📜 On-Chain Vault Audit Feed</div>
             <span style="font-size: 11px; color: var(--text-muted);">Live Move Events</span>
