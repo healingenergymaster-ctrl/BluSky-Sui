@@ -2010,12 +2010,21 @@
         document.getElementById('portShares').textContent = pos.shares.toLocaleString(undefined, { maximumFractionDigits: isLiveVault ? 0 : 2 });
         document.getElementById('portPoolShare').textContent = `${pos.shareOfPoolPct.toFixed(1)}% of Vault`;
         document.getElementById('portInitial').textContent = '$' + pos.initialDepositUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        document.getElementById('portYield').textContent = '+$' + pos.accruedYieldUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const rawYield = Number(pos.accruedYieldExactUsd ?? pos.accruedYieldUsd ?? 0);
+        const yieldEl = document.getElementById('portYield');
+        yieldEl.textContent = rawYield >= 0
+          ? `+$${Math.abs(rawYield) < 0.05 && rawYield > 0 ? rawYield.toFixed(4) : Math.abs(rawYield).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+          : `-$${Math.abs(rawYield) < 0.05 ? Math.abs(rawYield).toFixed(4) : Math.abs(rawYield).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+        yieldEl.style.color = rawYield >= 0 ? 'var(--green)' : 'var(--yellow)';
         const portSub = document.getElementById('portYieldSub');
         if (portSub) {
           const posAnnual = Number(pos.currentValuationUsd || 0) * currentNetApyRate;
           const posMonthly = posAnnual / 12;
-          portSub.textContent = `Est. ~$${posMonthly.toFixed(2)} / mo · ~$${posAnnual.toFixed(2)} / yr`;
+          const feeNote = Number(pos.unclaimedFeeShareUsd || 0) > 0
+            ? `+$${Number(pos.unclaimedFeeShareUsd).toFixed(4)} live CLMM fees · `
+            : '';
+          portSub.textContent = `${feeNote}Est. ~$${posMonthly.toFixed(2)} / mo · ~$${posAnnual.toFixed(2)} / yr`;
+          portSub.style.color = rawYield >= 0 ? 'var(--green)' : 'var(--text-muted)';
         }
       } else {
         userShares = 0;
@@ -2023,9 +2032,14 @@
         document.getElementById('portShares').textContent = '0';
         document.getElementById('portPoolShare').textContent = '0.0% of Vault';
         document.getElementById('portInitial').textContent = '$0.00';
-        document.getElementById('portYield').textContent = '+$0.00';
+        const yieldEl = document.getElementById('portYield');
+        yieldEl.textContent = '+$0.00';
+        yieldEl.style.color = 'var(--green)';
         const portSub = document.getElementById('portYieldSub');
-        if (portSub) portSub.textContent = 'Compounded in NAV';
+        if (portSub) {
+          portSub.textContent = 'Compounded in NAV';
+          portSub.style.color = 'var(--green)';
+        }
       }
 
       document.getElementById('withdrawAvailLabel').textContent = `Available: ${userShares.toLocaleString(undefined, { maximumFractionDigits: isLiveVault ? 0 : 2 })} Shares`;

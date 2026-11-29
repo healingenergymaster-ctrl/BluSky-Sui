@@ -383,8 +383,8 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
     ? Object.values(catalog).filter((v) => v?.objectId && v.key !== vaultConfig.key && /^0x[0-9a-fA-F]{32,64}$/.test(v.objectId))
     : [];
 
-  // 1. Run CLMM analysis (reusing preloaded pool/position), sibling vault snapshots, accrued fees, recent Bluefin fills, and user share lookup in parallel
-  const [clmmAnalysis, liveFees, userPosition, siblingSnapshots, recentBluefinFills] = await Promise.all([
+  // 1. Run CLMM analysis (reusing preloaded pool/position), sibling vault snapshots, accrued fees, and recent Bluefin fills in parallel
+  const [clmmAnalysis, liveFees, siblingSnapshots, recentBluefinFills] = await Promise.all([
     dexService.analyzePosition(
       targetPoolId,
       posLowerTick,
@@ -402,7 +402,6 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
           vaultSnapshot.position
         )
       : Promise.resolve(null),
-    userAddress ? vaultApi.getUserPosition(userAddress, simPrice, vaultSnapshot) : Promise.resolve(null),
     Promise.all(siblingVaults.map(async (vCfg) => {
       const sDex = vCfg.dex === 'turbos' ? turbosService : defaultCetusService;
       const snap = await sDex.getVaultSnapshot(vCfg.objectId).catch(() => null);
@@ -412,6 +411,10 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
       ? hedgingEngine.bluefinService.getRecentTrades(5).catch(() => [])
       : Promise.resolve([])
   ]);
+
+  const userPosition = userAddress
+    ? await vaultApi.getUserPosition(userAddress, simPrice, vaultSnapshot, liveFees?.compoundedYieldUsd || 0)
+    : null;
 
   if (hasLivePos) {
     const resolvedFees = liveFees || {
@@ -708,7 +711,16 @@ const server = http.createServer(async (req, res) => {
     const { vaultConfig, dexService } = getVaultRuntime(vaultKey);
     const snap = vaultConfig.objectId ? await dexService.getVaultSnapshot(vaultConfig.objectId).catch(() => null) : null;
     const simPrice = resolveScenarioPrice(snap?.pool?.currentPrice || await fetchLiveSuiPrice(), currentScenario);
-    const position = await vaultApi.getUserPosition(address, simPrice, snap);
+    const fees = (snap?.positionNftId && snap?.pool && currentScenario === 'normal')
+      ? await dexService.getVaultAccruedFees(
+          snap.vaultId,
+          snap.pool,
+          vaultConfig.callPackageId || vaultConfig.packageId,
+          operatorAddress || SUI_CONFIG.feeTreasuryAddress,
+          snap.position
+        ).catch(() => null)
+      : null;
+    const position = await vaultApi.getUserPosition(address, simPrice, snap, fees?.compoundedYieldUsd || 0);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ success: true, vaultKey: vaultConfig.key, position }));
     return;

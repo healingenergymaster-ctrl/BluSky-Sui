@@ -1,6 +1,7 @@
 // src/dashboard/vaultApi.mjs
 // Public Dashboard API & Yield Analytics Service
 
+import { normalizeStructTag } from '@mysten/sui/utils';
 import { SUI_CONFIG, getVaultCatalog, resolveVaultConfig } from '../config.mjs';
 import { VaultContractService, listAllOwnedVaultShares } from '../services/vaultContract.mjs';
 import { computeMarketNeutralApy } from '../hedging/deltaMath.mjs';
@@ -13,6 +14,7 @@ export class VaultApiService {
   constructor(options = {}) {
     this.vaultService = options.vaultService || new VaultContractService();
     this.vaultApyCache = new Map();
+    this.userCostBasisCache = new Map();
     this.historicalEvents = [
       {
         id: 'evt_001',
@@ -366,13 +368,124 @@ export class VaultApiService {
     return result;
   }
 
+  async _fetchLiveCostBasisUsd(userAddress, vaultSnapshot, currentPrice, userSharesRaw) {
+    if (!userAddress || !vaultSnapshot?.vaultId || userSharesRaw <= 0n) return null;
+    const cacheKey = `${vaultSnapshot.vaultId.toLowerCase()}:${userAddress.toLowerCase()}:${userSharesRaw.toString()}`;
+    const cached = this.userCostBasisCache.get(cacheKey);
+    if (cached && Date.now() - cached.ts < 600_000) {
+      return cached.value;
+    }
+
+    const query = `
+      query($user: SuiAddress!, $vault: SuiAddress!) {
+        transactions(last: 50, filter: { sentAddress: $user, affectedObject: $vault }) {
+          nodes {
+            effects {
+              status
+              timestamp
+              events {
+                nodes {
+                  contents { type { repr } json }
+                }
+              }
+            }
+          }
+        }
+      }
+    `;
+    const res = await fetch(SUI_CONFIG.graphqlUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        query,
+        variables: { user: userAddress, vault: vaultSnapshot.vaultId }
+      }),
+      signal: AbortSignal.timeout(5000)
+    });
+    const json = await res.json();
+    const nodes = json?.data?.transactions?.nodes || [];
+    if (nodes.length === 0) return null;
+
+    const normUsdc = normalizeStructTag(SUI_CONFIG.coins.USDC);
+    const isUsdcCoinB = normalizeStructTag(vaultSnapshot.coinTypeB || '') === normUsdc;
+    const targetVaultLc = vaultSnapshot.vaultId.toLowerCase();
+    const q64 = 18446744073709551616;
+
+    const ordered = [...nodes].sort((a, b) => {
+      const ta = new Date(a?.effects?.timestamp || 0).getTime();
+      const tb = new Date(b?.effects?.timestamp || 0).getTime();
+      return ta - tb;
+    });
+
+    let costBasisUsd = 0;
+    let trackedShares = 0;
+
+    for (const tx of ordered) {
+      if (tx?.effects?.status !== 'SUCCESS') continue;
+      const events = tx.effects.events?.nodes || [];
+      let txPrice = currentPrice;
+      for (const ev of events) {
+        const typeStr = ev?.contents?.type?.repr || '';
+        const j = ev?.contents?.json;
+        if (!j || !typeStr.includes('SwapEvent')) continue;
+        const sqrtRaw = j.sqrt_price ?? j.after_sqrt_price;
+        if (sqrtRaw !== undefined) {
+          const s = Number(sqrtRaw) / q64;
+          const rawBPerA = s * s;
+          const derived = isUsdcCoinB ? rawBPerA * 1000 : (rawBPerA > 0 ? 1000 / rawBPerA : 0);
+          if (Number.isFinite(derived) && derived > 0.01 && derived < 1000) {
+            txPrice = derived;
+          }
+        }
+      }
+
+      for (const ev of events) {
+        const typeStr = ev?.contents?.type?.repr || '';
+        const j = ev?.contents?.json;
+        if (!j) continue;
+        if (j.vault_id && String(j.vault_id).toLowerCase() !== targetVaultLc) continue;
+
+        if (typeStr.includes('::vault::DepositEvent')) {
+          const minted = Number(j.shares_minted || 0);
+          const amtA = Number(j.amount_a || 0);
+          const amtB = Number(j.amount_b || 0);
+          const suiAmt = isUsdcCoinB ? (amtA / 1e9) : (amtB / 1e9);
+          const usdcAmt = isUsdcCoinB ? (amtB / 1e6) : (amtA / 1e6);
+          const depUsd = suiAmt * txPrice + usdcAmt;
+          if (minted > 0 && Number.isFinite(depUsd) && depUsd > 0) {
+            costBasisUsd += depUsd;
+            trackedShares += minted;
+          }
+        } else if (typeStr.includes('::vault::WithdrawEvent')) {
+          const burned = Number(j.shares_burned || 0);
+          if (burned > 0 && trackedShares > 0) {
+            const burnFrac = Math.min(1, burned / trackedShares);
+            costBasisUsd = Math.max(0, costBasisUsd * (1 - burnFrac));
+            trackedShares = Math.max(0, trackedShares - burned);
+          }
+        }
+      }
+    }
+
+    const userSharesNum = Number(userSharesRaw);
+    const value = (trackedShares > 0 && costBasisUsd > 0 && userSharesNum > 0)
+      ? (Math.abs(trackedShares - userSharesNum) / userSharesNum <= 0.1 ? costBasisUsd : costBasisUsd * (userSharesNum / trackedShares))
+      : null;
+
+    if (value !== null) {
+      this.userCostBasisCache.set(cacheKey, { value, ts: Date.now() });
+    }
+    return value;
+  }
+
   /**
-   * Returns a user's portfolio position (real on-chain VaultShare objects when connected to a live Vault).
+   * Returns a user's portfolio position (real on-chain VaultShare objects + GraphQL cost basis + live unclaimed fees).
    * @param {string} userAddress
    * @param {number} currentPrice
    * @param {Object|null} vaultSnapshot
+   * @param {number} unclaimedInvestorFeesUsd
    */
-  async getUserPosition(userAddress, currentPrice = 0.895, vaultSnapshot = null) {
+  async getUserPosition(userAddress, currentPrice = 0.895, vaultSnapshot = null, unclaimedInvestorFeesUsd = 0) {
     if (!userAddress) return null;
 
     if (
@@ -389,14 +502,26 @@ export class VaultApiService {
         const userSharesNum = Number(userSharesRaw);
         const vaultTvlUsd = vaultSnapshot.totalUsdc + vaultSnapshot.totalSui * currentPrice;
         const shareFraction = totalSharesNum > 0 ? userSharesNum / totalSharesNum : 0;
-        const currentValuationUsd = vaultTvlUsd * shareFraction;
+        const baseVaultValuationUsd = vaultTvlUsd * shareFraction;
+        const unclaimedFeeShareUsd = Math.max(0, Number(unclaimedInvestorFeesUsd || 0)) * shareFraction;
+        const currentValuationUsd = baseVaultValuationUsd + unclaimedFeeShareUsd;
+
+        let liveCostBasisUsd = null;
+        if (userSharesRaw > 0n) {
+          liveCostBasisUsd = await this._fetchLiveCostBasisUsd(userAddress, vaultSnapshot, currentPrice, userSharesRaw).catch(() => null);
+        }
+        const initialDepositUsd = liveCostBasisUsd !== null ? liveCostBasisUsd : baseVaultValuationUsd;
+        const accruedYieldUsd = currentValuationUsd - initialDepositUsd;
 
         return {
           userAddress: userAddress.toLowerCase(),
           shares: userSharesNum,
-          initialDepositUsd: Math.round(currentValuationUsd * 100) / 100,
+          initialDepositUsd: Math.round(initialDepositUsd * 100) / 100,
           currentValuationUsd: Math.round(currentValuationUsd * 100) / 100,
-          accruedYieldUsd: 0,
+          accruedYieldUsd: Math.round(accruedYieldUsd * 100) / 100,
+          accruedYieldExactUsd: Math.round(accruedYieldUsd * 10000) / 10000,
+          unclaimedFeeShareUsd: Math.round(unclaimedFeeShareUsd * 10000) / 10000,
+          hasCostBasis: liveCostBasisUsd !== null,
           shareOfPoolPct: Math.round(shareFraction * 10000) / 100,
           hasPosition: userSharesRaw > 0n,
           isLiveOnChain: true
