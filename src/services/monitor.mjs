@@ -160,11 +160,13 @@ export class PositionMonitor {
     const isTurbos = vaultCfg.dex === 'turbos';
     const builder = isTurbos ? this.turbosPtbBuilder : this.cetusPtbBuilder;
     const dexService = isTurbos ? this.turbosService : this.cetusService;
+    const posLiqBig = BigInt(liveVaultSnapshot.position?.liquidity || 0);
     const swapPlan = computeCetusFlashSwapAndAddPlan({
       rawCoinA: liveVaultSnapshot.totalRawA,
       rawCoinB: liveVaultSnapshot.totalRawB,
       poolSqrtPriceX64: analysis.pool.sqrtPriceX64,
       poolLiquidity: analysis.pool.liquidity,
+      subtractPoolLiquidity: analysis.rangeMetrics?.inRange ? posLiqBig : 0n,
       lowerTick: targetRange.lowerTick,
       upperTick: targetRange.upperTick,
       feeRateBps: analysis.pool.feeRate || vaultCfg.feeRateBps || 500,
@@ -192,6 +194,10 @@ export class PositionMonitor {
       ptbOptions.feeType = analysis.pool.feeType;
       ptbOptions.positionLiquidity = liveVaultSnapshot.position?.liquidity || '0';
       ptbOptions.rewarderDetails = analysis.pool.rewarderDetails || [];
+      const posAmtA = BigInt(liveVaultSnapshot.positionAmounts?.amountA || 0n);
+      const posAmtB = BigInt(liveVaultSnapshot.positionAmounts?.amountB || 0n);
+      ptbOptions.minDecreaseA = posAmtA > 10000n ? (posAmtA * 90n) / 100n : 0n;
+      ptbOptions.minDecreaseB = posAmtB > 10000n ? (posAmtB * 90n) / 100n : 0n;
     } else {
       ptbOptions.redeployFixAmount = swapPlan.redeployFixAmount;
       ptbOptions.isFixA = swapPlan.isFixA;

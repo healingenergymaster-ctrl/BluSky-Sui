@@ -81,6 +81,22 @@ module turbos_clmm::position_manager {
         (out_a, out_b)
     }
 
+    #[allow(unused_type_parameter)]
+    public fun collect_with_return_<CoinTypeA, CoinTypeB, FeeType>(
+        pool: &mut Pool<CoinTypeA, CoinTypeB, FeeType>,
+        _positions: &mut Positions,
+        _nft: &mut TurbosPositionNFT,
+        amount_a_max: u64,
+        amount_b_max: u64,
+        _recipient: address,
+        _deadline: u64,
+        _clock: &Clock,
+        _versioned: &Versioned,
+        ctx: &mut TxContext
+    ): (Coin<CoinTypeA>, Coin<CoinTypeB>) {
+        pool::take_fees(pool, amount_a_max, amount_b_max, ctx)
+    }
+
     #[test_only]
     public fun new_for_testing(ctx: &mut TxContext): Positions {
         Positions { id: object::new(ctx), liq: table::new(ctx) }

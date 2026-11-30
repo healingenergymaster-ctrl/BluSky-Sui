@@ -14,6 +14,23 @@ import {
 
 const isValidSuiObjectId = (id) => typeof id === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(id) && id.length >= 34;
 const U64_MAX = 18446744073709551615n;
+const MIN_SQRT_PRICE_X64 = 4295048017n;
+const MAX_SQRT_PRICE_X64 = 79226673515401279992447579054n;
+const scaleBigIntByFloat = (valBig, frac) => {
+  const v = BigInt(valBig || 0n);
+  if (v <= 0n || !Number.isFinite(frac) || frac <= 0) return 0n;
+  const scaledBps = BigInt(Math.max(1, Math.floor(frac * 1_000_000)));
+  return (v * scaledBps) / 1_000_000n;
+};
+const clampSqrtLimit = (limit, a2b) => {
+  if (limit === undefined || limit === null || limit === '') {
+    return a2b ? MIN_SQRT_PRICE_X64 : MAX_SQRT_PRICE_X64;
+  }
+  const v = BigInt(limit);
+  if (v < MIN_SQRT_PRICE_X64) return MIN_SQRT_PRICE_X64;
+  if (v > MAX_SQRT_PRICE_X64) return MAX_SQRT_PRICE_X64;
+  return v;
+};
 
 export class RebalancePtbBuilder {
   constructor(turbosService) {
@@ -68,7 +85,7 @@ export class RebalancePtbBuilder {
     if (amtRaw <= 0n) return;
 
     const a2b = typeof swapPlan.a2b === 'boolean' ? swapPlan.a2b : swapPlan.swapDirection === 'A_TO_B';
-    const sqrtLimit = BigInt(swapPlan.sqrtPriceLimit || (a2b ? '4295048016' : '79226673515401279992447579055'));
+    const sqrtLimit = clampSqrtLimit(swapPlan.sqrtPriceLimit, a2b);
     const minOutRaw = BigInt(swapPlan.minSwapOutRaw || 0n);
     const deadline = BigInt(Date.now() + 180_000);
     const inCoinType = a2b ? coinTypeA : coinTypeB;
@@ -121,6 +138,10 @@ export class RebalancePtbBuilder {
     coinB,
     newLowerTick,
     newUpperTick,
+    amountAMin = 0n,
+    amountBMin = 0n,
+    minNewLiquidity = 1n,
+    useTypedFinish = true,
     timestampMs = Date.now()
   }) {
     const deadline = BigInt(Date.now() + 180_000);
@@ -141,36 +162,56 @@ export class RebalancePtbBuilder {
         tx.pure.bool(newUpperTick < 0),
         valA,
         valB,
-        tx.pure.u64(0n),
-        tx.pure.u64(0n),
+        tx.pure.u64(BigInt(amountAMin || 0n)),
+        tx.pure.u64(BigInt(amountBMin || 0n)),
         tx.pure.u64(deadline),
         tx.object('0x6'),
         tx.object(this.contracts.Versioned)
       ]
     });
 
-    const [someNewPos] = tx.moveCall({
-      target: '0x1::option::some',
-      typeArguments: [positionType],
-      arguments: [newPos]
-    });
-
     const tickToU32 = (t) => ((t < 0 ? 4294967296 + Math.trunc(t) : Math.trunc(t)) >>> 0);
 
-    tx.moveCall({
-      target: `${vaultPkg}::vault::finish_rebalance`,
-      typeArguments: [coinTypeA, coinTypeB, positionType],
-      arguments: [
-        tx.object(vaultId),
-        receipt,
-        someNewPos,
-        leftA,
-        leftB,
-        tx.pure.u32(tickToU32(newLowerTick)),
-        tx.pure.u32(tickToU32(newUpperTick)),
-        tx.pure.u64(BigInt(timestampMs))
-      ]
-    });
+    if (useTypedFinish) {
+      const safeMinLiq = BigInt(minNewLiquidity || 1n) > 0n ? BigInt(minNewLiquidity || 1n) : 1n;
+      tx.moveCall({
+        target: `${vaultPkg}::vault::finish_turbos_rebalance`,
+        typeArguments: [coinTypeA, coinTypeB],
+        arguments: [
+          tx.object(vaultId),
+          receipt,
+          tx.object(this.contracts.Positions),
+          newPos,
+          leftA,
+          leftB,
+          tx.pure.u32(tickToU32(newLowerTick)),
+          tx.pure.u32(tickToU32(newUpperTick)),
+          tx.pure.u128(safeMinLiq),
+          tx.pure.u64(BigInt(timestampMs))
+        ]
+      });
+    } else {
+      const [someNewPos] = tx.moveCall({
+        target: '0x1::option::some',
+        typeArguments: [positionType],
+        arguments: [newPos]
+      });
+
+      tx.moveCall({
+        target: `${vaultPkg}::vault::finish_rebalance`,
+        typeArguments: [coinTypeA, coinTypeB, positionType],
+        arguments: [
+          tx.object(vaultId),
+          receipt,
+          someNewPos,
+          leftA,
+          leftB,
+          tx.pure.u32(tickToU32(newLowerTick)),
+          tx.pure.u32(tickToU32(newUpperTick)),
+          tx.pure.u64(BigInt(timestampMs))
+        ]
+      });
+    }
   }
 
   /**
@@ -258,8 +299,13 @@ export class RebalancePtbBuilder {
     coinTypeA = SUI_CONFIG.coins.SUI,
     coinTypeB = SUI_CONFIG.coins.USDC,
     feeType = `${TURBOS_MAINNET_CONTRACTS.PackageIdOriginal}::fee500bps::FEE500BPS`,
-    positionLiquidity = '0',
+    positionLiquidity = null,
+    skipDecreaseLiquidity = false,
+    minDecreaseA = 0n,
+    minDecreaseB = 0n,
+    minNewLiquidity = null,
     rewarderDetails = [],
+    rewardRecipient = SUI_CONFIG.feeTreasuryAddress,
     isLiveRebalance = false,
     gasBudget = 150000000
   }) {
@@ -292,8 +338,9 @@ export class RebalancePtbBuilder {
         arguments: [optOldPos]
       });
 
-      const liqBig = BigInt(positionLiquidity || 0);
-      if (liqBig > 0n) {
+      // Always fetch live on-chain liquidity and remove 100% unless explicitly zero/skipped
+      const shouldDecrease = !skipDecreaseLiquidity && (positionLiquidity === null || positionLiquidity === undefined || BigInt(positionLiquidity) > 0n);
+      if (shouldDecrease) {
         const [posAddr] = tx.moveCall({
           target: '0x2::object::id_address',
           typeArguments: [positionType],
@@ -312,8 +359,8 @@ export class RebalancePtbBuilder {
             tx.object(this.contracts.Positions),
             oldPos,
             livePosLiq,
-            tx.pure.u64(0n),
-            tx.pure.u64(0n),
+            tx.pure.u64(BigInt(minDecreaseA || 0n)),
+            tx.pure.u64(BigInt(minDecreaseB || 0n)),
             tx.pure.u64(deadline),
             tx.object('0x6'),
             tx.object(this.contracts.Versioned)
@@ -339,13 +386,21 @@ export class RebalancePtbBuilder {
           tx.object(this.contracts.Versioned)
         ]
       });
-      tx.moveCall({ target: '0x2::coin::join', typeArguments: [coinTypeA], arguments: [idleCoinA, feeCoinA] });
-      tx.moveCall({ target: '0x2::coin::join', typeArguments: [coinTypeB], arguments: [idleCoinB, feeCoinB] });
-      steps.push({ step: 3, action: 'collect_with_return_', target: `${turbosPkg}::position_manager::collect_with_return_` });
+      // Route Turbos trading fees through vault::harvest_rebalance_fees so treasury performance fee & events execute
+      const [netFeeCoinA, netFeeCoinB] = tx.moveCall({
+        target: `${vaultPackageId}::vault::harvest_rebalance_fees`,
+        typeArguments: [coinTypeA, coinTypeB],
+        arguments: [tx.object(vaultId), receipt, feeCoinA, feeCoinB]
+      });
+      tx.moveCall({ target: '0x2::coin::join', typeArguments: [coinTypeA], arguments: [idleCoinA, netFeeCoinA] });
+      tx.moveCall({ target: '0x2::coin::join', typeArguments: [coinTypeB], arguments: [idleCoinB, netFeeCoinB] });
+      steps.push({ step: 3, action: 'collect_and_harvest_fees', target: `${vaultPackageId}::vault::harvest_rebalance_fees` });
 
+      // Collect from ALL configured rewarders (including ended campaigns with emissionsPerSecond == 0)
+      // so unclaimed historical rewards are never forfeited or cause position_manager::burn to abort.
+      const resolvedRewardRecipient = rewardRecipient || SUI_CONFIG.feeTreasuryAddress || ownerAddress;
       for (const r of (rewarderDetails || [])) {
         if (!r?.vault || !r?.coinType) continue;
-        if (Number(r.emissionsPerSecond || 0) <= 0) continue;
         const [rewardCoin] = tx.moveCall({
           target: `${turbosPkg}::position_manager::collect_reward_with_return_`,
           typeArguments: [coinTypeA, coinTypeB, feeType, r.coinType],
@@ -356,7 +411,7 @@ export class RebalancePtbBuilder {
             tx.object(r.vault),
             tx.pure.u64(BigInt(r.index ?? 0)),
             tx.pure.u64(U64_MAX),
-            tx.pure.address(ownerAddress),
+            tx.pure.address(resolvedRewardRecipient),
             tx.pure.u64(deadline),
             tx.object('0x6'),
             tx.object(this.contracts.Versioned)
@@ -368,7 +423,7 @@ export class RebalancePtbBuilder {
         } else if (normR === normalizeStructTag(coinTypeB)) {
           tx.moveCall({ target: '0x2::coin::join', typeArguments: [coinTypeB], arguments: [idleCoinB, rewardCoin] });
         } else {
-          tx.transferObjects([rewardCoin], ownerAddress);
+          tx.transferObjects([rewardCoin], resolvedRewardRecipient);
         }
       }
 
@@ -393,6 +448,14 @@ export class RebalancePtbBuilder {
       });
       steps.push({ step: 5, action: 'swap_optimal_ratio', direction: swapPlan?.swapDirection || 'NONE' });
 
+      const resolvedMinNewLiq = minNewLiquidity !== null && minNewLiquidity !== undefined
+        ? BigInt(minNewLiquidity)
+        : (swapPlan?.estimatedDeltaLiquidity > 0n
+            ? (BigInt(swapPlan.estimatedDeltaLiquidity) * 90n) / 100n
+            : 1n);
+      const mintMinA = swapPlan?.expectedDeployA > 10000n ? (BigInt(swapPlan.expectedDeployA) * 90n) / 100n : 0n;
+      const mintMinB = swapPlan?.expectedDeployB > 10000n ? (BigInt(swapPlan.expectedDeployB) * 90n) / 100n : 0n;
+
       this._appendMintAndFinishVaultMoves({
         tx,
         vaultPkg: vaultPackageId,
@@ -407,9 +470,12 @@ export class RebalancePtbBuilder {
         coinA: idleCoinA,
         coinB: idleCoinB,
         newLowerTick,
-        newUpperTick
+        newUpperTick,
+        amountAMin: mintMinA,
+        amountBMin: mintMinB,
+        minNewLiquidity: resolvedMinNewLiq > 0n ? resolvedMinNewLiq : 1n
       });
-      steps.push({ step: 6, action: 'mint_and_finish_rebalance', lowerTick: newLowerTick, upperTick: newUpperTick });
+      steps.push({ step: 6, action: 'mint_and_finish_turbos_rebalance', lowerTick: newLowerTick, upperTick: newUpperTick });
     } else {
       steps.push(
         { step: 1, action: 'collect_with_return_', target: `${turbosPkg}::position_manager::collect_with_return_` },
@@ -467,7 +533,11 @@ export class RebalancePtbBuilder {
     const coinTypeA = vaultSnapshot.coinTypeA;
     const coinTypeB = vaultSnapshot.coinTypeB;
     const normUsdc = normalizeStructTag(SUI_CONFIG.coins.USDC);
+    const isUsdcCoinA = normalizeStructTag(coinTypeA) === normUsdc;
     const isUsdcCoinB = normalizeStructTag(coinTypeB) === normUsdc;
+    if (!isUsdcCoinA && !isUsdcCoinB) {
+      throw new Error(`USDC Zap-Deposit requires CoinA or CoinB to be USDC (got ${coinTypeA}, ${coinTypeB})`);
+    }
     const rawDepositUsdc = BigInt(Math.round(amtUsdc * 1e6));
     if (rawDepositUsdc <= 0n) {
       throw new Error('Deposit amount is below 1 micro-USDC minimum');
@@ -482,7 +552,19 @@ export class RebalancePtbBuilder {
     const turbosPkg = this.contracts.PackageId;
     const positionType = this._resolvePositionStructType();
 
-    const swapSafetyBufferPct = 2.0;
+    // Pre-compute idle allocation ratios BEFORE swap planning so out-of-range positions with idle reserves
+    // retain enough of BOTH coins for on-chain `absorb_pro_rata_idle`.
+    const sqrtFloat = Number(pool.sqrtPriceX64) / 18446744073709551616;
+    const spotRawPriceBPerA = sqrtFloat * sqrtFloat;
+    const alloc = computeDepositLpAllocation({
+      vaultSnapshot,
+      rawPriceBPerA: spotRawPriceBPerA,
+      safetyFactor: 0.96,
+      maxCap: 0.985
+    });
+
+    const swapSlippagePct = Math.max(Number(SUI_CONFIG.strategy.maxSlippagePct || 0.5), 1.5);
+    const swapSafetyBufferPct = Math.max(2.5, swapSlippagePct + 1.0);
     const swapPlan = computeCetusFlashSwapAndAddPlan({
       rawCoinA,
       rawCoinB,
@@ -492,27 +574,36 @@ export class RebalancePtbBuilder {
       upperTick: pos.upperTick,
       feeRateBps: pool.feeRate || 500,
       safetyBufferPct: swapSafetyBufferPct,
-      slippagePct: Math.max(Number(SUI_CONFIG.strategy.maxSlippagePct || 0.5), 1.5)
+      slippagePct: swapSlippagePct,
+      targetExtraRatioA: alloc.extraRatioA,
+      targetExtraRatioB: alloc.extraRatioB,
+      reserveIdleAToPosInB: alloc.reserveIdleAToPosInB,
+      reserveIdleBToPosInB: alloc.reserveIdleBToPosInB
     });
 
-    const rawPriceBPerA = Number(swapPlan.rawPriceBPerA || 0);
-    const postSwapValueInB = Number(swapPlan.estimatedPostSwapA) * rawPriceBPerA + Number(swapPlan.estimatedPostSwapB);
-    const {
-      vaultTvlInB,
-      effectiveLpFrac
-    } = computeDepositLpAllocation({
-      vaultSnapshot,
-      rawPriceBPerA,
-      safetyFactor: 0.96,
-      maxCap: 0.985
-    });
-    const expectedLpValueInB = postSwapValueInB * effectiveLpFrac;
+    // Apply both swap safety buffer and LP fraction via pure BigInt math so desired amounts never exceed realized swap output
+    const postSwapBufferFactor = Math.max(0.5, 1 - swapSafetyBufferPct / 100);
+    const combinedScale = alloc.effectiveLpFrac * postSwapBufferFactor;
+    const desiredRawA = scaleBigIntByFloat(swapPlan.estimatedPostSwapA, combinedScale);
+    const desiredRawB = scaleBigIntByFloat(swapPlan.estimatedPostSwapB, combinedScale);
+
     const totalSharesBig = BigInt(vaultSnapshot.totalShares || 0n);
+    const posLiqBig = BigInt(pos.liquidity || 0n);
+    const expectedDeltaLiq = scaleBigIntByFloat(swapPlan.estimatedDeltaLiquidity, alloc.effectiveLpFrac);
 
-    const sharesToMint =
-      totalSharesBig > 0n && vaultTvlInB > 0
-        ? BigInt(Math.max(1, Math.floor((Number(totalSharesBig) * expectedLpValueInB) / vaultTvlInB)))
-        : BigInt(Math.max(1, Math.floor(expectedLpValueInB)));
+    let sharesToMint;
+    if (totalSharesBig > 0n && posLiqBig > 0n && expectedDeltaLiq > 0n) {
+      sharesToMint = (totalSharesBig * expectedDeltaLiq) / posLiqBig;
+      if (sharesToMint <= 0n) sharesToMint = 1n;
+    } else {
+      const rawPriceBPerA = Number(swapPlan.rawPriceBPerA || spotRawPriceBPerA);
+      const deployedLpValInB =
+        (Number(swapPlan.expectedDeployA) * rawPriceBPerA + Number(swapPlan.expectedDeployB)) * alloc.effectiveLpFrac;
+      sharesToMint =
+        totalSharesBig > 0n && alloc.vaultPosInB > 0
+          ? BigInt(Math.max(1, Math.floor((Number(totalSharesBig) * deployedLpValInB) / alloc.vaultPosInB)))
+          : BigInt(Math.max(1, Math.floor(deployedLpValInB)));
+    }
 
     const tx = new Transaction();
     tx.setSender(userAddress);
@@ -544,12 +635,13 @@ export class RebalancePtbBuilder {
     });
 
     const deadline = BigInt(Date.now() + 180_000);
-    const desiredRawA = BigInt(Math.max(0, Math.floor(Number(swapPlan.estimatedPostSwapA) * effectiveLpFrac)));
-    const desiredRawB = BigInt(Math.max(0, Math.floor(Number(swapPlan.estimatedPostSwapB) * effectiveLpFrac)));
     const lpDesiredA = tx.pure.u64(desiredRawA);
     const lpDesiredB = tx.pure.u64(desiredRawB);
 
-    const minShares = BigInt(Math.max(1, Math.floor(Number(sharesToMint) * 0.96)));
+    const minShares = (() => {
+      const m = (sharesToMint * 95n) / 100n;
+      return m > 0n ? m : 1n;
+    })();
     const [newShare, leftCoinA, leftCoinB] = tx.moveCall({
       target: `${vaultCallPackageId}::vault::deposit_turbos_active`,
       typeArguments: [coinTypeA, coinTypeB, feeType],
@@ -698,8 +790,10 @@ export class RebalancePtbBuilder {
     }
 
     const deadline = BigInt(Date.now() + 180_000);
-    const minOutA = estOutA > 10000n ? (estOutA * 97n) / 100n : 0n;
-    const minOutB = estOutB > 10000n ? (estOutB * 97n) / 100n : 0n;
+    const tickWidth = Math.max(1, Math.abs(Number(pos.upperTick || 0) - Number(pos.lowerTick || 0)));
+    const minOutKeepBps = tickWidth < 1200 ? 9000n : (tickWidth < 2500 ? 9400n : 9700n);
+    const minOutA = estOutA > 10000n ? (estOutA * minOutKeepBps) / 10000n : 0n;
+    const minOutB = estOutB > 10000n ? (estOutB * minOutKeepBps) / 10000n : 0n;
     const [outCoinA, outCoinB] = tx.moveCall({
       target: `${vaultCallPackageId}::vault::withdraw_turbos_active`,
       typeArguments: [coinTypeA, coinTypeB, feeType],
@@ -727,15 +821,20 @@ export class RebalancePtbBuilder {
       const usdcType = isUsdcCoinB ? coinTypeB : coinTypeA;
       const suiCoin = isUsdcCoinB ? outCoinA : outCoinB;
       const usdcCoin = isUsdcCoinB ? outCoinB : outCoinA;
+      const inRange =
+        Number(pool.currentTick) >= Number(pos.lowerTick) &&
+        Number(pool.currentTick) <= Number(pos.upperTick);
       const { sqrtPriceLimit, minSwapOutRaw, estimatedSwapOutRaw } = computeSingleSwapSlippageBounds({
         swapAmountRaw: suiEstRaw,
         a2b,
         poolSqrtPriceX64: pool.sqrtPriceX64,
         poolLiquidity: pool.liquidity,
+        subtractPoolLiquidity: inRange ? liqToRemove : 0n,
         feeRateBps: pool.feeRate || 500,
         slippagePct: 2.5
       });
 
+      const guardedMinSwapOut = (minSwapOutRaw * minOutKeepBps) / 10000n;
       const [suiVal] = tx.moveCall({ target: '0x2::coin::value', typeArguments: [suiType], arguments: [suiCoin] });
       const fn = a2b ? 'swap_a_b_with_return_' : 'swap_b_a_with_return_';
       const [swappedCoin, changeCoin] = tx.moveCall({
@@ -745,8 +844,8 @@ export class RebalancePtbBuilder {
           tx.object(targetPoolId),
           this._appendCoinVec(tx, suiType, suiCoin),
           suiVal,
-          tx.pure.u64(minSwapOutRaw),
-          tx.pure.u128(BigInt(sqrtPriceLimit)),
+          tx.pure.u64(guardedMinSwapOut),
+          tx.pure.u128(clampSqrtLimit(sqrtPriceLimit, a2b)),
           tx.pure.bool(true),
           tx.pure.address(userAddress),
           tx.pure.u64(deadline),

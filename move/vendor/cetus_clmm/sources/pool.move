@@ -9,6 +9,8 @@ module cetusclmm::pool {
         id: UID,
         bal_a: Balance<CoinTypeA>,
         bal_b: Balance<CoinTypeB>,
+        fee_a: Balance<CoinTypeA>,
+        fee_b: Balance<CoinTypeB>,
     }
 
     public struct AddLiquidityReceipt<phantom CoinTypeA, phantom CoinTypeB> {
@@ -74,20 +76,50 @@ module cetusclmm::pool {
         )
     }
 
+    public fun collect_fee<CoinTypeA, CoinTypeB>(
+        _config: &GlobalConfig,
+        pool: &mut Pool<CoinTypeA, CoinTypeB>,
+        position_nft: &Position,
+        _recalculate: bool,
+    ): (Balance<CoinTypeA>, Balance<CoinTypeB>) {
+        assert!(position::pool_id(position_nft) == object::id(pool), 3);
+        let fa = balance::withdraw_all(&mut pool.fee_a);
+        let fb = balance::withdraw_all(&mut pool.fee_b);
+        (fa, fb)
+    }
+
     #[test_only]
     public fun new_for_testing<CoinTypeA, CoinTypeB>(
         bal_a: Balance<CoinTypeA>,
         bal_b: Balance<CoinTypeB>,
         ctx: &mut TxContext
     ): Pool<CoinTypeA, CoinTypeB> {
-        Pool { id: object::new(ctx), bal_a, bal_b }
+        Pool {
+            id: object::new(ctx),
+            bal_a,
+            bal_b,
+            fee_a: balance::zero<CoinTypeA>(),
+            fee_b: balance::zero<CoinTypeB>(),
+        }
+    }
+
+    #[test_only]
+    public fun add_fees_for_testing<CoinTypeA, CoinTypeB>(
+        pool: &mut Pool<CoinTypeA, CoinTypeB>,
+        fee_a: Balance<CoinTypeA>,
+        fee_b: Balance<CoinTypeB>,
+    ) {
+        balance::join(&mut pool.fee_a, fee_a);
+        balance::join(&mut pool.fee_b, fee_b);
     }
 
     #[test_only]
     public fun destroy_for_testing<CoinTypeA, CoinTypeB>(pool: Pool<CoinTypeA, CoinTypeB>) {
-        let Pool { id, bal_a, bal_b } = pool;
+        let Pool { id, bal_a, bal_b, fee_a, fee_b } = pool;
         balance::destroy_for_testing(bal_a);
         balance::destroy_for_testing(bal_b);
+        balance::destroy_for_testing(fee_a);
+        balance::destroy_for_testing(fee_b);
         object::delete(id);
     }
 }

@@ -11,6 +11,8 @@ module turbos_clmm::pool {
         id: UID,
         bal_a: Balance<CoinTypeA>,
         bal_b: Balance<CoinTypeB>,
+        fee_a: Balance<CoinTypeA>,
+        fee_b: Balance<CoinTypeB>,
     }
 
     #[test_only]
@@ -30,7 +32,39 @@ module turbos_clmm::pool {
         bal_b: Balance<CoinTypeB>,
         ctx: &mut TxContext
     ): Pool<CoinTypeA, CoinTypeB, FeeType> {
-        Pool { id: object::new(ctx), bal_a, bal_b }
+        Pool {
+            id: object::new(ctx),
+            bal_a,
+            bal_b,
+            fee_a: balance::zero<CoinTypeA>(),
+            fee_b: balance::zero<CoinTypeB>(),
+        }
+    }
+
+    #[test_only]
+    public fun add_fees_for_testing<CoinTypeA, CoinTypeB, FeeType>(
+        pool: &mut Pool<CoinTypeA, CoinTypeB, FeeType>,
+        fee_a: Balance<CoinTypeA>,
+        fee_b: Balance<CoinTypeB>,
+    ) {
+        balance::join(&mut pool.fee_a, fee_a);
+        balance::join(&mut pool.fee_b, fee_b);
+    }
+
+    public(package) fun take_fees<CoinTypeA, CoinTypeB, FeeType>(
+        pool: &mut Pool<CoinTypeA, CoinTypeB, FeeType>,
+        amount_a_max: u64,
+        amount_b_max: u64,
+        ctx: &mut TxContext
+    ): (sui::coin::Coin<CoinTypeA>, sui::coin::Coin<CoinTypeB>) {
+        let avail_a = balance::value(&pool.fee_a);
+        let avail_b = balance::value(&pool.fee_b);
+        let take_a = if (avail_a < amount_a_max) { avail_a } else { amount_a_max };
+        let take_b = if (avail_b < amount_b_max) { avail_b } else { amount_b_max };
+        (
+            sui::coin::from_balance(balance::split(&mut pool.fee_a, take_a), ctx),
+            sui::coin::from_balance(balance::split(&mut pool.fee_b, take_b), ctx),
+        )
     }
 
     public(package) fun deposit_balances<CoinTypeA, CoinTypeB, FeeType>(
@@ -60,9 +94,11 @@ module turbos_clmm::pool {
 
     #[test_only]
     public fun destroy_for_testing<CoinTypeA, CoinTypeB, FeeType>(pool: Pool<CoinTypeA, CoinTypeB, FeeType>) {
-        let Pool { id, bal_a, bal_b } = pool;
+        let Pool { id, bal_a, bal_b, fee_a, fee_b } = pool;
         balance::destroy_for_testing(bal_a);
         balance::destroy_for_testing(bal_b);
+        balance::destroy_for_testing(fee_a);
+        balance::destroy_for_testing(fee_b);
         object::delete(id);
     }
 }

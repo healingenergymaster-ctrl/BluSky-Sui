@@ -23,6 +23,23 @@ export function tickToU32(tick) {
 }
 
 const isValidSuiObjectId = (id) => typeof id === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(id) && id.length >= 34;
+const MIN_SQRT_PRICE_X64 = 4295048017n;
+const MAX_SQRT_PRICE_X64 = 79226673515401279992447579054n;
+const scaleBigIntByFloat = (valBig, frac) => {
+  const v = BigInt(valBig || 0n);
+  if (v <= 0n || !Number.isFinite(frac) || frac <= 0) return 0n;
+  const scaledBps = BigInt(Math.max(1, Math.floor(frac * 1_000_000)));
+  return (v * scaledBps) / 1_000_000n;
+};
+const clampSqrtLimit = (limit, a2b) => {
+  if (limit === undefined || limit === null || limit === '') {
+    return a2b ? MIN_SQRT_PRICE_X64 : MAX_SQRT_PRICE_X64;
+  }
+  const v = BigInt(limit);
+  if (v < MIN_SQRT_PRICE_X64) return MIN_SQRT_PRICE_X64;
+  if (v > MAX_SQRT_PRICE_X64) return MAX_SQRT_PRICE_X64;
+  return v;
+};
 
 export class CetusRebalancePtbBuilder {
   constructor(cetusService) {
@@ -55,10 +72,12 @@ export class CetusRebalancePtbBuilder {
   }
 
   /**
-   * Shared helper: executes a Cetus `flash_swap` and immediately repays it from `balA` / `balB`.
+   * Shared helper: executes a Cetus `flash_swap`, enforces on-chain `minSwapOutRaw` via `vault::assert_min_balance`,
+   * and repays the exact debt reported by `cetus::pool::swap_pay_amount(&flashReceipt)`.
    */
   _appendFlashSwapMoves({
     tx,
+    vaultPkg = null,
     cetusCallPkg,
     globalConfigId,
     poolId,
@@ -75,7 +94,9 @@ export class CetusRebalancePtbBuilder {
     if (amtRaw <= 0n) return;
 
     const a2b = typeof swapPlan.a2b === 'boolean' ? swapPlan.a2b : swapPlan.swapDirection === 'A_TO_B';
-    const sqrtLimit = BigInt(swapPlan.sqrtPriceLimit || (a2b ? '4295048016' : '79226673515401279992447579055'));
+    const sqrtLimit = clampSqrtLimit(swapPlan.sqrtPriceLimit, a2b);
+    const minOutRaw = BigInt(swapPlan.minSwapOutRaw || 0n);
+
     const [swapOutA, swapOutB, flashReceipt] = tx.moveCall({
       target: `${cetusCallPkg}::pool::flash_swap`,
       typeArguments: [coinTypeA, coinTypeB],
@@ -89,6 +110,23 @@ export class CetusRebalancePtbBuilder {
         tx.object('0x6')
       ]
     });
+
+    // Enforce on-chain minimum swap output slippage guard (prevents MEV sandwiching)
+    if (minOutRaw > 0n && isValidSuiObjectId(vaultPkg)) {
+      tx.moveCall({
+        target: `${vaultPkg}::vault::assert_min_balance`,
+        typeArguments: [a2b ? coinTypeB : coinTypeA],
+        arguments: [a2b ? swapOutB : swapOutA, tx.pure.u64(minOutRaw)]
+      });
+    }
+
+    // Query exact repayment debt from FlashSwapReceipt (safe even under partial fills / tick rounding)
+    const [payAmt] = tx.moveCall({
+      target: `${cetusCallPkg}::pool::swap_pay_amount`,
+      typeArguments: [coinTypeA, coinTypeB],
+      arguments: [flashReceipt]
+    });
+
     const [zeroPay] = tx.moveCall({
       target: '0x2::balance::zero',
       typeArguments: [a2b ? coinTypeB : coinTypeA],
@@ -97,7 +135,7 @@ export class CetusRebalancePtbBuilder {
     const [exactPay] = tx.moveCall({
       target: '0x2::balance::split',
       typeArguments: [a2b ? coinTypeA : coinTypeB],
-      arguments: [a2b ? balA : balB, tx.pure.u64(amtRaw)]
+      arguments: [a2b ? balA : balB, payAmt]
     });
     tx.moveCall({
       target: `${cetusCallPkg}::pool::repay_flash_swap`,
@@ -177,7 +215,8 @@ export class CetusRebalancePtbBuilder {
 
   /**
    * Shared MoveCall helper: opens a new Cetus CLMM Position, adds liquidity fixing either CoinA or CoinB,
-   * splits exact repayment balances, repays AddLiquidityReceipt, and closes the Vault Hot-Potato RebalanceReceipt.
+   * splits exact repayment balances, repays AddLiquidityReceipt, and closes the Vault Hot-Potato RebalanceReceipt
+   * via typed `finish_cetus_rebalance` (enforcing pinned pool ID & minimum new liquidity).
    */
   _appendOpenAddAndFinishVaultMoves({
     tx,
@@ -196,6 +235,8 @@ export class CetusRebalancePtbBuilder {
     newUpperTick,
     fixAmount,
     isFixA,
+    minNewLiquidity = 1n,
+    useTypedFinish = true,
     timestampMs = Date.now()
   }) {
     const lowerU32 = tickToU32(newLowerTick);
@@ -237,26 +278,45 @@ export class CetusRebalancePtbBuilder {
       arguments: [balB]
     });
 
-    const [someNewPos] = tx.moveCall({
-      target: '0x1::option::some',
-      typeArguments: [positionType],
-      arguments: [newPos]
-    });
+    if (useTypedFinish) {
+      const safeMinLiq = BigInt(minNewLiquidity || 1n) > 0n ? BigInt(minNewLiquidity || 1n) : 1n;
+      tx.moveCall({
+        target: `${vaultPkg}::vault::finish_cetus_rebalance`,
+        typeArguments: [coinTypeA, coinTypeB],
+        arguments: [
+          tx.object(vaultId),
+          receipt,
+          newPos,
+          remCoinA,
+          remCoinB,
+          tx.pure.u32(lowerU32),
+          tx.pure.u32(upperU32),
+          tx.pure.u128(safeMinLiq),
+          tx.pure.u64(BigInt(timestampMs))
+        ]
+      });
+    } else {
+      const [someNewPos] = tx.moveCall({
+        target: '0x1::option::some',
+        typeArguments: [positionType],
+        arguments: [newPos]
+      });
 
-    tx.moveCall({
-      target: `${vaultPkg}::vault::finish_rebalance`,
-      typeArguments: [coinTypeA, coinTypeB, positionType],
-      arguments: [
-        tx.object(vaultId),
-        receipt,
-        someNewPos,
-        remCoinA,
-        remCoinB,
-        tx.pure.u32(lowerU32),
-        tx.pure.u32(upperU32),
-        tx.pure.u64(BigInt(timestampMs))
-      ]
-    });
+      tx.moveCall({
+        target: `${vaultPkg}::vault::finish_rebalance`,
+        typeArguments: [coinTypeA, coinTypeB, positionType],
+        arguments: [
+          tx.object(vaultId),
+          receipt,
+          someNewPos,
+          remCoinA,
+          remCoinB,
+          tx.pure.u32(lowerU32),
+          tx.pure.u32(upperU32),
+          tx.pure.u64(BigInt(timestampMs))
+        ]
+      });
+    }
   }
 
   /**
@@ -381,6 +441,8 @@ export class CetusRebalancePtbBuilder {
     isLiveRebalance = false,
     rewardCoins = [],
     rewarderGlobalVaultId = null,
+    rewardRecipient = SUI_CONFIG.feeTreasuryAddress,
+    minNewLiquidity = null,
     gasBudget = 100000000
   }) {
     const targetPoolId = poolId || this.contracts.pools.sui_usdc_025 || this.contracts.pools.sui_usdc;
@@ -401,33 +463,12 @@ export class CetusRebalancePtbBuilder {
       isValidSuiObjectId(targetPoolId);
 
     if (shouldPopulateLiveMoves) {
-      // Step 1: Borrow Position NFT from Vault DOF & collect Cetus fees while vault is NOT locked
-      const [borrowedPos] = tx.moveCall({
-        target: `${vaultPackageId}::vault::borrow_position`,
-        typeArguments: [coinTypeA, coinTypeB, positionType],
-        arguments: [tx.object(vaultId)]
-      });
-      const [feeBalA, feeBalB] = tx.moveCall({
-        target: `${cetusCallPkg}::pool::collect_fee`,
-        typeArguments: [coinTypeA, coinTypeB],
-        arguments: [tx.object(globalConfigId), tx.object(targetPoolId), borrowedPos, tx.pure.bool(true)]
-      });
-
-      // Step 2: Route collected fees into Vault harvest_and_compound (10% treasury fee + 90% auto-compound)
-      const [feeCoinA] = tx.moveCall({
-        target: '0x2::coin::from_balance',
-        typeArguments: [coinTypeA],
-        arguments: [feeBalA]
-      });
-      const [feeCoinB] = tx.moveCall({
-        target: '0x2::coin::from_balance',
-        typeArguments: [coinTypeB],
-        arguments: [feeBalB]
-      });
+      // Step 1 & 2: Collect Cetus fees inside Vault module (no public borrow_position),
+      // deduct treasury performance fee, and auto-compound remainder into Vault balances
       tx.moveCall({
-        target: `${vaultPackageId}::vault::harvest_and_compound`,
+        target: `${vaultPackageId}::vault::compound_cetus_fees`,
         typeArguments: [coinTypeA, coinTypeB],
-        arguments: [tx.object(operatorCapId), tx.object(vaultId), feeCoinA, feeCoinB]
+        arguments: [tx.object(vaultId), tx.object(globalConfigId), tx.object(targetPoolId)]
       });
 
       // Step 3: Start Hot-Potato Rebalance (extracts Position NFT + compounded Vault CoinA/CoinB + RebalanceReceipt)
@@ -468,14 +509,23 @@ export class CetusRebalancePtbBuilder {
       tx.moveCall({ target: '0x2::balance::join', typeArguments: [coinTypeA], arguments: [balA, removedBalA] });
       tx.moveCall({ target: '0x2::balance::join', typeArguments: [coinTypeB], arguments: [balB, removedBalB] });
 
-      // Ensure zero remaining fee balance on position after remove_liquidity
+      // Ensure zero remaining fee balance on position after remove_liquidity; route through harvest_rebalance_fees
       const [postFeeA, postFeeB] = tx.moveCall({
         target: `${cetusCallPkg}::pool::collect_fee`,
         typeArguments: [coinTypeA, coinTypeB],
         arguments: [tx.object(globalConfigId), tx.object(targetPoolId), oldPos, tx.pure.bool(false)]
       });
-      tx.moveCall({ target: '0x2::balance::join', typeArguments: [coinTypeA], arguments: [balA, postFeeA] });
-      tx.moveCall({ target: '0x2::balance::join', typeArguments: [coinTypeB], arguments: [balB, postFeeB] });
+      const [postFeeCoinA] = tx.moveCall({ target: '0x2::coin::from_balance', typeArguments: [coinTypeA], arguments: [postFeeA] });
+      const [postFeeCoinB] = tx.moveCall({ target: '0x2::coin::from_balance', typeArguments: [coinTypeB], arguments: [postFeeB] });
+      const [netPostFeeCoinA, netPostFeeCoinB] = tx.moveCall({
+        target: `${vaultPackageId}::vault::harvest_rebalance_fees`,
+        typeArguments: [coinTypeA, coinTypeB],
+        arguments: [tx.object(vaultId), receipt, postFeeCoinA, postFeeCoinB]
+      });
+      const [netPostFeeBalA] = tx.moveCall({ target: '0x2::coin::into_balance', typeArguments: [coinTypeA], arguments: [netPostFeeCoinA] });
+      const [netPostFeeBalB] = tx.moveCall({ target: '0x2::coin::into_balance', typeArguments: [coinTypeB], arguments: [netPostFeeCoinB] });
+      tx.moveCall({ target: '0x2::balance::join', typeArguments: [coinTypeA], arguments: [balA, netPostFeeBalA] });
+      tx.moveCall({ target: '0x2::balance::join', typeArguments: [coinTypeB], arguments: [balB, netPostFeeBalB] });
 
       // Collect all active Cetus pool rewards so close_position passes Cetus cleanliness invariant
       const resolvedRewardVault = rewarderGlobalVaultId || this.contracts.rewarderGlobalVaultId;
@@ -512,7 +562,8 @@ export class CetusRebalancePtbBuilder {
         }
       }
       if (externalRewardCoins.length > 0) {
-        tx.transferObjects(externalRewardCoins, ownerAddress || SUI_CONFIG.feeTreasuryAddress);
+        const resolvedRewardRecipient = rewardRecipient || SUI_CONFIG.feeTreasuryAddress || ownerAddress;
+        tx.transferObjects(externalRewardCoins, resolvedRewardRecipient);
       }
 
       tx.moveCall({
@@ -521,9 +572,10 @@ export class CetusRebalancePtbBuilder {
         arguments: [tx.object(globalConfigId), tx.object(targetPoolId), oldPos]
       });
 
-      // Step 5 (optional): Execute on-chain flash swap if requested
+      // Step 5 (optional): Execute on-chain flash swap with minOut + swap_pay_amount guard
       this._appendFlashSwapMoves({
         tx,
+        vaultPkg: vaultPackageId,
         cetusCallPkg,
         globalConfigId,
         poolId: targetPoolId,
@@ -534,7 +586,12 @@ export class CetusRebalancePtbBuilder {
         swapPlan
       });
 
-      // Steps 6 & 7: Open new Cetus Position, add concentrated liquidity, & finish_rebalance (DOF re-lock)
+      // Steps 6 & 7: Open new Cetus Position, add concentrated liquidity, & finish_cetus_rebalance
+      const resolvedMinNewLiq = minNewLiquidity !== null && minNewLiquidity !== undefined
+        ? BigInt(minNewLiquidity)
+        : (swapPlan?.estimatedDeltaLiquidity > 0n
+            ? (BigInt(swapPlan.estimatedDeltaLiquidity) * 90n) / 100n
+            : 1n);
       this._appendOpenAddAndFinishVaultMoves({
         tx,
         vaultPkg: vaultPackageId,
@@ -551,7 +608,8 @@ export class CetusRebalancePtbBuilder {
         newLowerTick,
         newUpperTick,
         fixAmount: redeployFixAmount,
-        isFixA
+        isFixA,
+        minNewLiquidity: resolvedMinNewLiq > 0n ? resolvedMinNewLiq : 1n
       });
     }
 
@@ -669,11 +727,10 @@ export class CetusRebalancePtbBuilder {
   }
 
   /**
-   * Builds an atomic Zap-Deposit PTB for a user supplying single-sided USDC:
-   * borrows the active CLMM Position NFT (`start_deposit_liquidity`), executes an exact
-   * `flash_swap` matching the active position tick range ratio, adds proportional liquidity
-   * directly into the Vault's active Position NFT, absorbs rounding dust, and mints a
-   * proportional `VaultShare` NFT to `userAddress` (`finish_deposit_liquidity`).
+   * Builds a permissionless atomic Zap-Deposit PTB for a user supplying single-sided USDC:
+   * reserves required pro-rata idle coins (including for out-of-range positions), executes a slippage-guarded
+   * Cetus `flash_swap`, and invokes `vault::deposit_cetus_active` (auto-harvesting accrued fees and minting
+   * proportional `VaultShare` NFTs directly to `userAddress` without OperatorCap).
    */
   async buildZapDepositPtb({
     userAddress,
@@ -700,7 +757,11 @@ export class CetusRebalancePtbBuilder {
     const coinTypeA = vaultSnapshot.coinTypeA;
     const coinTypeB = vaultSnapshot.coinTypeB;
     const normUsdc = normalizeStructTag(SUI_CONFIG.coins.USDC);
+    const isUsdcCoinA = normalizeStructTag(coinTypeA) === normUsdc;
     const isUsdcCoinB = normalizeStructTag(coinTypeB) === normUsdc;
+    if (!isUsdcCoinA && !isUsdcCoinB) {
+      throw new Error(`USDC Zap-Deposit requires CoinA or CoinB to be USDC (got ${coinTypeA}, ${coinTypeB})`);
+    }
     const rawDepositUsdc = BigInt(Math.round(amtUsdc * 1e6));
     if (rawDepositUsdc <= 0n) {
       throw new Error('Deposit amount is below 1 micro-USDC minimum');
@@ -715,6 +776,17 @@ export class CetusRebalancePtbBuilder {
     const positionType = this._resolvePositionStructType();
     const globalConfigId = this.contracts.globalConfigId;
 
+    // Pre-compute idle allocation ratios BEFORE swap planning so out-of-range positions with idle reserves
+    // retain enough of BOTH coins to satisfy on-chain `absorb_pro_rata_idle`.
+    const sqrtFloat = Number(pool.sqrtPriceX64) / 18446744073709551616;
+    const spotRawPriceBPerA = sqrtFloat * sqrtFloat;
+    const alloc = computeDepositLpAllocation({
+      vaultSnapshot,
+      rawPriceBPerA: spotRawPriceBPerA,
+      safetyFactor: 0.96,
+      maxCap: 1.0
+    });
+
     const swapSafetyBufferPct = 5.0;
     const swapPlan = computeCetusFlashSwapAndAddPlan({
       rawCoinA,
@@ -725,28 +797,38 @@ export class CetusRebalancePtbBuilder {
       upperTick: pos.upperTick,
       feeRateBps: pool.feeRate || 500,
       safetyBufferPct: swapSafetyBufferPct,
-      slippagePct: Math.max(Number(SUI_CONFIG.strategy.maxSlippagePct || 0.5), 1.5)
+      slippagePct: Math.max(Number(SUI_CONFIG.strategy.maxSlippagePct || 0.5), 1.5),
+      targetExtraRatioA: alloc.extraRatioA,
+      targetExtraRatioB: alloc.extraRatioB,
+      reserveIdleAToPosInB: alloc.reserveIdleAToPosInB,
+      reserveIdleBToPosInB: alloc.reserveIdleBToPosInB
     });
 
-    const rawPriceBPerA = Number(swapPlan.rawPriceBPerA || 0);
-    const postSwapValueInB = Number(swapPlan.estimatedPostSwapA) * rawPriceBPerA + Number(swapPlan.estimatedPostSwapB);
-    const {
-      vaultTvlInB,
-      effectiveLpFrac
-    } = computeDepositLpAllocation({
-      vaultSnapshot,
-      rawPriceBPerA,
-      safetyFactor: 0.96,
-      maxCap: 1.0
-    });
-    const effectiveRedeployFix = BigInt(Math.max(1, Math.floor(Number(swapPlan.redeployFixAmount) * effectiveLpFrac)));
-    const expectedLpValueInB = postSwapValueInB * (1 - swapSafetyBufferPct / 100) * effectiveLpFrac;
+    const effectiveRedeployFix = (() => {
+      const scaled = scaleBigIntByFloat(swapPlan.redeployFixAmount, alloc.effectiveLpFrac);
+      return scaled > 0n ? scaled : 1n;
+    })();
     const totalSharesBig = BigInt(vaultSnapshot.totalShares || 0n);
+    const posLiqBig = BigInt(pos.liquidity || 0n);
 
-    const sharesToMint =
-      totalSharesBig > 0n && vaultTvlInB > 0
-        ? BigInt(Math.max(1, Math.floor((Number(totalSharesBig) * expectedLpValueInB) / vaultTvlInB)))
-        : BigInt(Math.max(1, Math.floor(expectedLpValueInB)));
+    // Compute exact expected minted shares from on-chain liquidity delta formula: delta_liq * total_shares / liq_before
+    let expectedDeltaLiq = 0n;
+    if (swapPlan.redeployFixAmount > 0n && swapPlan.estimatedDeltaLiquidity > 0n) {
+      expectedDeltaLiq = (swapPlan.estimatedDeltaLiquidity * effectiveRedeployFix) / swapPlan.redeployFixAmount;
+    }
+    let sharesToMint;
+    if (totalSharesBig > 0n && posLiqBig > 0n && expectedDeltaLiq > 0n) {
+      sharesToMint = (totalSharesBig * expectedDeltaLiq) / posLiqBig;
+      if (sharesToMint <= 0n) sharesToMint = 1n;
+    } else {
+      const rawPriceBPerA = Number(swapPlan.rawPriceBPerA || spotRawPriceBPerA);
+      const deployedLpValInB =
+        (Number(swapPlan.expectedDeployA) * rawPriceBPerA + Number(swapPlan.expectedDeployB)) * alloc.effectiveLpFrac;
+      sharesToMint =
+        totalSharesBig > 0n && alloc.vaultPosInB > 0
+          ? BigInt(Math.max(1, Math.floor((Number(totalSharesBig) * deployedLpValInB) / alloc.vaultPosInB)))
+          : BigInt(Math.max(1, Math.floor(deployedLpValInB)));
+    }
 
     const tx = new Transaction();
     tx.setSender(userAddress);
@@ -766,6 +848,7 @@ export class CetusRebalancePtbBuilder {
 
     this._appendFlashSwapMoves({
       tx,
+      vaultPkg: vaultCallPackageId,
       cetusCallPkg,
       globalConfigId,
       poolId: targetPoolId,
@@ -787,7 +870,10 @@ export class CetusRebalancePtbBuilder {
       arguments: [balB]
     });
 
-    const minShares = BigInt(Math.max(1, Math.floor(Number(sharesToMint) * 0.97)));
+    const minShares = (() => {
+      const m = (sharesToMint * 95n) / 100n;
+      return m > 0n ? m : 1n;
+    })();
     const [newShare, leftCoinA, leftCoinB] = tx.moveCall({
       target: `${vaultCallPackageId}::vault::deposit_cetus_active`,
       typeArguments: [coinTypeA, coinTypeB],
@@ -848,10 +934,10 @@ export class CetusRebalancePtbBuilder {
   }
 
   /**
-   * Builds an atomic Withdraw PTB against an active CLMM position:
+   * Builds a permissionless atomic Withdraw PTB against an active CLMM position:
    * merges/splits the user's `VaultShare` NFTs to the exact requested share burn amount,
-   * extracts pro-rata idle coins + removes pro-rata Cetus CLMM liquidity, re-locks the position
-   * (`finish_withdraw_liquidity`), and transfers SUI + USDC directly to `userAddress`.
+   * invokes `vault::withdraw_cetus_active` (auto-harvesting accrued fees + removing pro-rata liquidity),
+   * optionally executes a slippage-guarded `flash_swap` into USDC, and transfers assets to `userAddress`.
    */
   async buildActiveWithdrawPtb({
     userAddress,
@@ -936,8 +1022,11 @@ export class CetusRebalancePtbBuilder {
       burnShareArg = splitOut;
     }
 
-    const minOutA = estOutA > 10000n ? (estOutA * 97n) / 100n : 0n;
-    const minOutB = estOutB > 10000n ? (estOutB * 97n) / 100n : 0n;
+    // Concentration-aware per-token withdrawal slippage floor (narrow bands shift individual coin ratios faster)
+    const tickWidth = Math.max(1, Math.abs(Number(pos.upperTick || 0) - Number(pos.lowerTick || 0)));
+    const minOutKeepBps = tickWidth < 1200 ? 9000n : (tickWidth < 2500 ? 9400n : 9700n);
+    const minOutA = estOutA > 10000n ? (estOutA * minOutKeepBps) / 10000n : 0n;
+    const minOutB = estOutB > 10000n ? (estOutB * minOutKeepBps) / 10000n : 0n;
     const [outCoinA, outCoinB] = tx.moveCall({
       target: `${vaultCallPackageId}::vault::withdraw_cetus_active`,
       typeArguments: [coinTypeA, coinTypeB],
@@ -961,11 +1050,15 @@ export class CetusRebalancePtbBuilder {
       const a2b = isUsdcCoinB;
       const suiType = isUsdcCoinB ? coinTypeA : coinTypeB;
       const usdcType = isUsdcCoinB ? coinTypeB : coinTypeA;
-      const { sqrtPriceLimit, estimatedSwapOutRaw } = computeSingleSwapSlippageBounds({
+      const inRange =
+        Number(vaultSnapshot.pool.currentTick) >= Number(pos.lowerTick) &&
+        Number(vaultSnapshot.pool.currentTick) <= Number(pos.upperTick);
+      const { sqrtPriceLimit, minSwapOutRaw, estimatedSwapOutRaw } = computeSingleSwapSlippageBounds({
         swapAmountRaw: suiEstRaw,
         a2b,
         poolSqrtPriceX64: vaultSnapshot.pool.sqrtPriceX64,
         poolLiquidity: vaultSnapshot.pool.liquidity,
+        subtractPoolLiquidity: inRange ? liqToRemove : 0n,
         feeRateBps: vaultSnapshot.pool.feeRate || 500,
         slippagePct: 2.5
       });
@@ -983,12 +1076,29 @@ export class CetusRebalancePtbBuilder {
           tx.pure.bool(a2b),
           tx.pure.bool(true),
           suiBalVal,
-          tx.pure.u128(BigInt(sqrtPriceLimit)),
+          tx.pure.u128(clampSqrtLimit(sqrtPriceLimit, a2b)),
           tx.object('0x6')
         ]
       });
+
+      // Enforce on-chain minSwapOutRaw on the USDC output balance (scaled with per-token band tolerance)
+      const guardedMinUsdcOut = (minSwapOutRaw * minOutKeepBps) / 10000n;
+      if (guardedMinUsdcOut > 0n && isValidSuiObjectId(vaultCallPackageId)) {
+        tx.moveCall({
+          target: `${vaultCallPackageId}::vault::assert_min_balance`,
+          typeArguments: [usdcType],
+          arguments: [a2b ? swapOutB : swapOutA, tx.pure.u64(guardedMinUsdcOut)]
+        });
+      }
+
+      // Repay exact swap_pay_amount(&flashReceipt) instead of withdraw_all
+      const [payAmt] = tx.moveCall({
+        target: `${cetusCallPkg}::pool::swap_pay_amount`,
+        typeArguments: [coinTypeA, coinTypeB],
+        arguments: [flashReceipt]
+      });
       const [zeroPay] = tx.moveCall({ target: '0x2::balance::zero', typeArguments: [usdcType], arguments: [] });
-      const [exactPay] = tx.moveCall({ target: '0x2::balance::withdraw_all', typeArguments: [suiType], arguments: [suiBal] });
+      const [exactPay] = tx.moveCall({ target: '0x2::balance::split', typeArguments: [suiType], arguments: [suiBal, payAmt] });
       tx.moveCall({
         target: `${cetusCallPkg}::pool::repay_flash_swap`,
         typeArguments: [coinTypeA, coinTypeB],

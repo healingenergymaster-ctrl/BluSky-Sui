@@ -261,10 +261,6 @@ module blusky_vault::vault_tests {
         let (tick_l1, tick_u1) = vault::current_ticks(&vault);
         assert!(tick_l1 == 100 && tick_u1 == 200, 311);
 
-        // Verify borrow_position
-        let pos1_ref = vault::borrow_position<SUI_TEST, USDC_TEST, MockPositionNFT>(&vault);
-        assert!(pos1_ref.liquidity == 50000, 312);
-
         // Rebalance 2: Swap pos1 for pos2
         let (pos_opt2, ret_coin_a2, ret_coin_b2, receipt2) = vault::start_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(
             &cap,
@@ -274,6 +270,7 @@ module blusky_vault::vault_tests {
         assert!(option::is_some(&pos_opt2), 313);
         let extracted_pos1 = option::destroy_some(pos_opt2);
         assert!(object::id(&extracted_pos1) == pos1_id, 314);
+        assert!(extracted_pos1.liquidity == 50000, 312);
         destroy_mock_position(extracted_pos1);
 
         assert!(vault::is_rebalancing(&vault), 315);
@@ -300,16 +297,15 @@ module blusky_vault::vault_tests {
         let (tick_l2, tick_u2) = vault::current_ticks(&vault);
         assert!(tick_l2 == 150 && tick_u2 == 250, 320);
 
-        let pos2_ref = vault::borrow_position<SUI_TEST, USDC_TEST, MockPositionNFT>(&vault);
-        assert!(pos2_ref.liquidity == 80000, 321);
-
         // Unwrap active position cleanly back to idle state before legacy withdraw cleanup
         let (pos_opt_exit, c_exit_a, c_exit_b, receipt_exit) = vault::start_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(
             &cap,
             &mut vault,
             ts::ctx(&mut scenario),
         );
-        destroy_mock_position(option::destroy_some(pos_opt_exit));
+        let extracted_pos2 = option::destroy_some(pos_opt_exit);
+        assert!(extracted_pos2.liquidity == 80000, 321);
+        destroy_mock_position(extracted_pos2);
         vault::finish_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(
             &mut vault,
             receipt_exit,
@@ -914,19 +910,12 @@ module blusky_vault::vault_tests {
         ts::end(scenario);
     }
 
-    // Test 18: Active-LP zap deposit and active-LP withdraw flow
+    // Test 18 (C-4): Deprecated legacy start_deposit_liquidity aborts with EDeprecatedFunction
     #[test]
-    fun test_active_lp_deposit_and_withdraw_flow() {
+    #[expected_failure(abort_code = blusky_vault::vault::EDeprecatedFunction)]
+    fun test_deprecated_start_deposit_liquidity_aborts() {
         let mut scenario = ts::begin(ADMIN);
         let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
-
-        // Initial deposit & lock MockPositionNFT
-        ts::next_tx(&mut scenario, USER1);
-        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
-        let c_a = coin::mint_for_testing<SUI_TEST>(10000, ts::ctx(&mut scenario));
-        let c_b = coin::mint_for_testing<USDC_TEST>(10000, ts::ctx(&mut scenario));
-        let share1 = vault::deposit(&mut vault, c_a, c_b, ts::ctx(&mut scenario));
-        ts::return_shared(vault);
 
         ts::next_tx(&mut scenario, ADMIN);
         let mut vault_admin = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
@@ -934,106 +923,42 @@ module blusky_vault::vault_tests {
         let pos = new_mock_position(71100, 73140, 50000, ts::ctx(&mut scenario));
         vault::deposit_position(&op_cap, &mut vault_admin, pos);
 
-        // Active-LP zap deposit for USER2
         let (pos_dep, dep_receipt) = vault::start_deposit_liquidity<SUI_TEST, USDC_TEST, MockPositionNFT>(
             &op_cap,
             &mut vault_admin,
         );
-        assert!(vault::is_rebalancing(&vault_admin), 1801);
-        let dust_a = coin::mint_for_testing<SUI_TEST>(10, ts::ctx(&mut scenario));
-        let dust_b = coin::mint_for_testing<USDC_TEST>(20, ts::ctx(&mut scenario));
-        let share2 = vault::finish_deposit_liquidity<SUI_TEST, USDC_TEST, MockPositionNFT>(
-            &mut vault_admin,
-            dep_receipt,
-            pos_dep,
-            dust_a,
-            dust_b,
-            5000,
-            5000,
-            10000,
-            ts::ctx(&mut scenario),
-        );
-        assert!(!vault::is_rebalancing(&vault_admin), 1802);
-        assert!(vault::total_shares(&vault_admin) == 30000, 1803);
-        assert!(vault::share_shares(&share2) == 10000, 1804);
-
-        // Active-LP partial withdraw of USER2 share2
-        let (pos_wd, idle_a, idle_b, wd_receipt) = vault::start_withdraw_liquidity<SUI_TEST, USDC_TEST, MockPositionNFT>(
-            &op_cap,
-            &mut vault_admin,
-            share2,
-            ts::ctx(&mut scenario),
-        );
-        assert!(vault::is_rebalancing(&vault_admin), 1805);
-        vault::finish_withdraw_liquidity<SUI_TEST, USDC_TEST, MockPositionNFT>(
-            &mut vault_admin,
-            wd_receipt,
-            pos_wd,
-            5000,
-            5000,
-            ts::ctx(&mut scenario),
-        );
-        assert!(!vault::is_rebalancing(&vault_admin), 1806);
-        assert!(vault::total_shares(&vault_admin) == 20000, 1807);
-
-        coin::burn_for_testing(idle_a);
-        coin::burn_for_testing(idle_b);
-
-        // Unwrap mock position cleanly before legacy withdraw cleanup
-        let (pos_opt_exit, c_exit_a, c_exit_b, receipt_exit) = vault::start_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(
-            &op_cap,
-            &mut vault_admin,
-            ts::ctx(&mut scenario),
-        );
-        destroy_mock_position(option::destroy_some(pos_opt_exit));
-        vault::finish_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(
-            &mut vault_admin,
-            receipt_exit,
-            option::none(),
-            c_exit_a,
-            c_exit_b,
-            71100,
-            73140,
-            4000,
-            ts::ctx(&mut scenario),
-        );
-
+        let dust_a = coin::zero<SUI_TEST>(ts::ctx(&mut scenario));
+        let dust_b = coin::zero<USDC_TEST>(ts::ctx(&mut scenario));
+        let s = vault::finish_deposit_liquidity(&mut vault_admin, dep_receipt, pos_dep, dust_a, dust_b, 0, 0, 1, ts::ctx(&mut scenario));
+        let (a, b) = vault::withdraw(&mut vault_admin, s, ts::ctx(&mut scenario));
+        coin::burn_for_testing(a);
+        coin::burn_for_testing(b);
         ts::return_to_sender(&scenario, op_cap);
         ts::return_shared(vault_admin);
-
-        ts::next_tx(&mut scenario, USER1);
-        let mut vault_u1 = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
-        let (op_a, op_b) = vault::withdraw(&mut vault_u1, share1, ts::ctx(&mut scenario));
-        coin::burn_for_testing(op_a);
-        coin::burn_for_testing(op_b);
-        ts::return_shared(vault_u1);
         ts::end(scenario);
     }
 
-    // Negative 18: Cross-vault operator cap fails on start_deposit_liquidity
+    // Negative 18 (C-4): Deprecated legacy start_withdraw_liquidity aborts with EDeprecatedFunction
     #[test]
-    #[expected_failure(abort_code = blusky_vault::vault::EInvalidOperatorCap)]
-    fun test_active_lp_deposit_cross_vault_cap_fails() {
+    #[expected_failure(abort_code = blusky_vault::vault::EDeprecatedFunction)]
+    fun test_deprecated_start_withdraw_liquidity_aborts() {
         let mut scenario = ts::begin(ADMIN);
-        let (v1_id, _a1_id, _op1_id) = setup_vault(&mut scenario);
-        let (_v2_id, _a2_id, op2_id) = setup_vault(&mut scenario);
+        let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, USER1);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let share = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        ts::return_shared(vault);
 
         ts::next_tx(&mut scenario, ADMIN);
-        let mut vault1 = ts::take_shared_by_id<Vault<SUI_TEST, USDC_TEST>>(&scenario, v1_id);
-        let cap2 = ts::take_from_sender_by_id<OperatorCap>(&scenario, op2_id);
-
-        let (pos, receipt) = vault::start_deposit_liquidity<SUI_TEST, USDC_TEST, MockPositionNFT>(
-            &cap2,
-            &mut vault1,
-        );
-        let dust_a = coin::zero<SUI_TEST>(ts::ctx(&mut scenario));
-        let dust_b = coin::zero<USDC_TEST>(ts::ctx(&mut scenario));
-        let s = vault::finish_deposit_liquidity(&mut vault1, receipt, pos, dust_a, dust_b, 0, 0, 1, ts::ctx(&mut scenario));
-        let (out_a, out_b) = vault::withdraw(&mut vault1, s, ts::ctx(&mut scenario));
-        coin::burn_for_testing(out_a);
-        coin::burn_for_testing(out_b);
-        ts::return_to_sender(&scenario, cap2);
-        ts::return_shared(vault1);
+        let mut vault_admin = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let (pos, a, b, receipt) = vault::start_withdraw_liquidity<SUI_TEST, USDC_TEST, MockPositionNFT>(&op_cap, &mut vault_admin, share, ts::ctx(&mut scenario));
+        vault::finish_withdraw_liquidity(&mut vault_admin, receipt, pos, 0, 0, ts::ctx(&mut scenario));
+        coin::burn_for_testing(a);
+        coin::burn_for_testing(b);
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault_admin);
         ts::end(scenario);
     }
 
@@ -1533,17 +1458,12 @@ module blusky_vault::vault_tests {
         ts::end(scenario);
     }
 
-    // Audit 6 (F-05): Spoofed Position NFT swap in finish_withdraw_liquidity fails (EInvalidReceipt)
+    // Audit 6 (C-1): Public borrow_position is disabled to prevent permissionless Cetus fee theft
     #[test]
-    #[expected_failure(abort_code = blusky_vault::vault::EInvalidReceipt)]
-    fun test_active_lp_withdraw_nft_swap_attack_fails() {
+    #[expected_failure(abort_code = blusky_vault::vault::EDeprecatedFunction)]
+    fun test_borrow_position_disabled_fails() {
         let mut scenario = ts::begin(ADMIN);
         let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
-
-        ts::next_tx(&mut scenario, USER1);
-        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
-        let s1 = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
-        ts::return_shared(vault);
 
         ts::next_tx(&mut scenario, ADMIN);
         let mut vault_admin = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
@@ -1551,24 +1471,7 @@ module blusky_vault::vault_tests {
         let real_pos = new_mock_position(100, 200, 10000, ts::ctx(&mut scenario));
         vault::deposit_position(&op_cap, &mut vault_admin, real_pos);
 
-        let half = {
-            let mut s_keep = s1;
-            let split = vault::split_share(&mut s_keep, 4000, ts::ctx(&mut scenario));
-            transfer::public_transfer(s_keep, USER1);
-            split
-        };
-
-        let (extracted_real, idle_a, idle_b, receipt) = vault::start_withdraw_liquidity<SUI_TEST, USDC_TEST, MockPositionNFT>(
-            &op_cap,
-            &mut vault_admin,
-            half,
-            ts::ctx(&mut scenario),
-        );
-        let fake_pos = new_mock_position(100, 200, 0, ts::ctx(&mut scenario));
-        vault::finish_withdraw_liquidity(&mut vault_admin, receipt, fake_pos, 0, 0, ts::ctx(&mut scenario));
-
-        destroy_mock_position(extracted_real);
-        coin::burn_for_testing(idle_a); coin::burn_for_testing(idle_b);
+        let _pos_ref = vault::borrow_position<SUI_TEST, USDC_TEST, MockPositionNFT>(&vault_admin);
         ts::return_to_sender(&scenario, op_cap);
         ts::return_shared(vault_admin);
         ts::end(scenario);
@@ -1619,6 +1522,476 @@ module blusky_vault::vault_tests {
         let (a, b) = vault::withdraw(&mut vault, s, ts::ctx(&mut scenario));
         coin::burn_for_testing(a); coin::burn_for_testing(b);
         ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // --- Independent Audit Remediation Tests (C-1 through L-2) ---
+
+    // C-1b: Safe compound_cetus_fees collects & compounds without leaking &CetusPosition
+    #[test]
+    fun test_c1_compound_cetus_fees_safe() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let admin_share = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        let g_cfg = cetus_config::new_for_testing(ts::ctx(&mut scenario));
+        let mut pool = cetus_pool::new_for_testing<SUI_TEST, USDC_TEST>(
+            balance::create_for_testing(10000),
+            balance::create_for_testing(10000),
+            ts::ctx(&mut scenario),
+        );
+        cetus_pool::add_fees_for_testing(&mut pool, balance::create_for_testing(1000), balance::create_for_testing(2000));
+        vault::deposit_position(&op_cap, &mut vault, cetus_position::new_for_testing(object::id(&pool), 20000, ts::ctx(&mut scenario)));
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+
+        // Anyone can safely trigger compounding; 10% goes to TREASURY, 90% into vault balances
+        ts::next_tx(&mut scenario, USER1);
+        let mut vault_u1 = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let (ga, gb) = vault::compound_cetus_fees(&mut vault_u1, &g_cfg, &mut pool, ts::ctx(&mut scenario));
+        assert!(ga == 1000 && gb == 2000, 3101);
+        let (bal_a, bal_b) = vault::balances(&vault_u1);
+        assert!(bal_a == 5900 && bal_b == 6800, 3102);
+        ts::return_shared(vault_u1);
+
+        ts::next_tx(&mut scenario, TREASURY);
+        let ta = ts::take_from_sender<Coin<SUI_TEST>>(&scenario);
+        let tb = ts::take_from_sender<Coin<USDC_TEST>>(&scenario);
+        assert!(coin::value(&ta) == 100 && coin::value(&tb) == 200, 3103);
+        coin::burn_for_testing(ta);
+        coin::burn_for_testing(tb);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault_end = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let clock = clock::create_for_testing(ts::ctx(&mut scenario));
+        let (oa, ob) = vault::withdraw_cetus_active(&mut vault_end, &g_cfg, &mut pool, admin_share, 1, 1, &clock, ts::ctx(&mut scenario));
+        coin::burn_for_testing(oa); coin::burn_for_testing(ob);
+        clock::destroy_for_testing(clock);
+        cetus_config::destroy_for_testing(g_cfg);
+        cetus_pool::destroy_for_testing(pool);
+        ts::return_shared(vault_end);
+        ts::end(scenario);
+    }
+
+    // C-2a: Idle deposit() blocks front-run ratio-skew theft (EImbalancedDeposit)
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EImbalancedDeposit)]
+    fun test_c2_idle_deposit_ratio_skew_theft_blocked() {
+        let mut scenario = ts::begin(ADMIN);
+        setup_vault(&mut scenario);
+
+        // Attacker seeds extreme ratio (10^12 A, 1000 B)
+        ts::next_tx(&mut scenario, USER1);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let s1 = vault::deposit(&mut vault, coin::mint_for_testing(1_000_000_000_000, ts::ctx(&mut scenario)), coin::mint_for_testing(1000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        ts::return_shared(vault);
+
+        // Victim deposits balanced (10^11 A, 10^8 B) -> must abort instead of donating 99.999% of B
+        ts::next_tx(&mut scenario, USER2);
+        let mut vault2 = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let s2 = vault::deposit(&mut vault2, coin::mint_for_testing(100_000_000_000, ts::ctx(&mut scenario)), coin::mint_for_testing(100_000_000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        let (a1, b1) = vault::withdraw(&mut vault2, s1, ts::ctx(&mut scenario));
+        let (a2, b2) = vault::withdraw(&mut vault2, s2, ts::ctx(&mut scenario));
+        coin::burn_for_testing(a1); coin::burn_for_testing(b1);
+        coin::burn_for_testing(a2); coin::burn_for_testing(b2);
+        ts::return_shared(vault2);
+        ts::end(scenario);
+    }
+
+    // C-2b: deposit_exact handles skewed vaults without u64 cast overflow and refunds 100% of excess coins
+    #[test]
+    fun test_c2_deposit_exact_no_u64_overflow_and_refunds_excess() {
+        let mut scenario = ts::begin(ADMIN);
+        setup_vault(&mut scenario);
+
+        // Seed extreme ratio where share_b = (10^8 * 10^12) / 1 = 10^20 > u64::MAX
+        ts::next_tx(&mut scenario, USER1);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let s1 = vault::deposit(&mut vault, coin::mint_for_testing(1_000_000_000_000, ts::ctx(&mut scenario)), coin::mint_for_testing(1, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        ts::return_shared(vault);
+
+        ts::next_tx(&mut scenario, USER2);
+        let mut vault2 = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let (s2, ref_a, ref_b) = vault::deposit_exact(
+            &mut vault2,
+            coin::mint_for_testing(100_000_000_000, ts::ctx(&mut scenario)),
+            coin::mint_for_testing(100_000_000, ts::ctx(&mut scenario)),
+            99_000_000_000,
+            ts::ctx(&mut scenario),
+        );
+        // Should mint ~10^11 shares and refund 99,999,999 of CoinB!
+        assert!(vault::share_shares(&s2) >= 99_000_000_000, 3201);
+        assert!(coin::value(&ref_b) == 99_999_999, 3202);
+        assert!(coin::value(&ref_a) == 0, 3203);
+        coin::burn_for_testing(ref_a);
+        coin::burn_for_testing(ref_b);
+
+        let (a1, b1) = vault::withdraw(&mut vault2, s1, ts::ctx(&mut scenario));
+        let (a2, b2) = vault::withdraw(&mut vault2, s2, ts::ctx(&mut scenario));
+        coin::burn_for_testing(a1); coin::burn_for_testing(b1);
+        coin::burn_for_testing(a2); coin::burn_for_testing(b2);
+        ts::return_shared(vault2);
+        ts::end(scenario);
+    }
+
+    // C-3a: Active Cetus deposit & withdraw auto-harvest accrued fees (blocks fee-sandwich theft & pays withdrawers)
+    #[test]
+    fun test_c3_cetus_active_auto_harvests_accrued_fees() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let admin_share = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        let g_cfg = cetus_config::new_for_testing(ts::ctx(&mut scenario));
+        let mut pool = cetus_pool::new_for_testing<SUI_TEST, USDC_TEST>(
+            balance::create_for_testing(10000),
+            balance::create_for_testing(10000),
+            ts::ctx(&mut scenario),
+        );
+        // Vault accrues 4000 A + 4000 B of UNCOLLECTED trading fees inside Cetus position
+        cetus_pool::add_fees_for_testing(&mut pool, balance::create_for_testing(4000), balance::create_for_testing(4000));
+        vault::deposit_position(&op_cap, &mut vault, cetus_position::new_for_testing(object::id(&pool), 20000, ts::ctx(&mut scenario)));
+        let clock = clock::create_for_testing(ts::ctx(&mut scenario));
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+
+        // USER1 adds +50% LP (5000 each). Auto-harvest compounds 90% of 4000 = 3600 each -> idle rises from 5000 to 8600!
+        // Therefore absorb_pro_rata_idle MUST charge USER1 50% of 8600 = 4300 each (not 2500)!
+        ts::next_tx(&mut scenario, USER1);
+        let mut vault_u1 = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let (u1_share, left_a, left_b) = vault::deposit_cetus_active(
+            &mut vault_u1,
+            &g_cfg,
+            &mut pool,
+            coin::mint_for_testing(10000, ts::ctx(&mut scenario)),
+            coin::mint_for_testing(10000, ts::ctx(&mut scenario)),
+            5000,
+            true,
+            5000,
+            &clock,
+            ts::ctx(&mut scenario),
+        );
+        // Spent = 5000 (LP) + 4300 (50% of 8600 idle+fees) = 9300 -> leftover = 700 each!
+        assert!(coin::value(&left_a) == 700 && coin::value(&left_b) == 700, 3301);
+        let (idle_a, idle_b) = vault::balances(&vault_u1);
+        assert!(idle_a == 12900 && idle_b == 12900, 3302);
+        coin::burn_for_testing(left_a); coin::burn_for_testing(left_b);
+
+        // Now accrue MORE uncollected fees (3000 each -> 2700 net LP) before USER1 withdraws
+        cetus_pool::add_fees_for_testing(&mut pool, balance::create_for_testing(3000), balance::create_for_testing(3000));
+        // USER1 holds 5000 / 15000 = 1/3 -> receives 1/3 of 2700 = +900 bonus fees on withdrawal!
+        let (wd_a, wd_b) = vault::withdraw_cetus_active(&mut vault_u1, &g_cfg, &mut pool, u1_share, 1, 1, &clock, ts::ctx(&mut scenario));
+        // Expected: 5000 (LP) + 4300 (prior idle) + 900 (1/3 of new net fees) = 10200!
+        assert!(coin::value(&wd_a) == 10200 && coin::value(&wd_b) == 10200, 3303);
+        coin::burn_for_testing(wd_a); coin::burn_for_testing(wd_b);
+
+        let (aa, ab) = vault::withdraw_cetus_active(&mut vault_u1, &g_cfg, &mut pool, admin_share, 1, 1, &clock, ts::ctx(&mut scenario));
+        coin::burn_for_testing(aa); coin::burn_for_testing(ab);
+        clock::destroy_for_testing(clock);
+        cetus_config::destroy_for_testing(g_cfg);
+        cetus_pool::destroy_for_testing(pool);
+        ts::return_shared(vault_u1);
+        ts::end(scenario);
+    }
+
+    // C-3b: Active Turbos deposit & withdraw auto-harvest accrued fees
+    #[test]
+    fun test_c3_turbos_active_auto_harvests_accrued_fees() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let admin_share = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+
+        let mut pool = turbos_pool::new_for_testing<SUI_TEST, USDC_TEST, FEE_TEST>(
+            balance::create_for_testing(10000),
+            balance::create_for_testing(10000),
+            ts::ctx(&mut scenario),
+        );
+        turbos_pool::add_fees_for_testing(&mut pool, balance::create_for_testing(4000), balance::create_for_testing(4000));
+        let versioned = turbos_pool::new_versioned_for_testing(ts::ctx(&mut scenario));
+        let mut positions = turbos_pm::new_for_testing(ts::ctx(&mut scenario));
+        let nft = turbos_nft::new_for_testing(object::id(&pool), object::id(&vault), ts::ctx(&mut scenario));
+        turbos_pm::register_for_testing(&mut positions, &nft, 20000);
+        vault::deposit_position(&op_cap, &mut vault, nft);
+        let clock = clock::create_for_testing(ts::ctx(&mut scenario));
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+
+        // USER1 adds +50% LP; auto-harvest adds 3600 net fees -> idle = 8600 -> USER1 must cover 4300 each!
+        ts::next_tx(&mut scenario, USER1);
+        let mut vault_u1 = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let (u1_share, left_a, left_b) = vault::deposit_turbos_active(
+            &mut vault_u1,
+            &mut pool,
+            &mut positions,
+            coin::mint_for_testing(10000, ts::ctx(&mut scenario)),
+            coin::mint_for_testing(10000, ts::ctx(&mut scenario)),
+            5000,
+            5000,
+            5000,
+            9999999,
+            &clock,
+            &versioned,
+            ts::ctx(&mut scenario),
+        );
+        assert!(coin::value(&left_a) == 700 && coin::value(&left_b) == 700, 3311);
+        coin::burn_for_testing(left_a); coin::burn_for_testing(left_b);
+
+        turbos_pool::add_fees_for_testing(&mut pool, balance::create_for_testing(3000), balance::create_for_testing(3000));
+        let (wd_a, wd_b) = vault::withdraw_turbos_active(&mut vault_u1, &mut pool, &mut positions, u1_share, 1, 1, 9999999, &clock, &versioned, ts::ctx(&mut scenario));
+        assert!(coin::value(&wd_a) == 10200 && coin::value(&wd_b) == 10200, 3312);
+        coin::burn_for_testing(wd_a); coin::burn_for_testing(wd_b);
+
+        let (aa, ab) = vault::withdraw_turbos_active(&mut vault_u1, &mut pool, &mut positions, admin_share, 1, 1, 9999999, &clock, &versioned, ts::ctx(&mut scenario));
+        coin::burn_for_testing(aa); coin::burn_for_testing(ab);
+        clock::destroy_for_testing(clock);
+        turbos_pool::destroy_versioned_for_testing(versioned);
+        turbos_pm::destroy_for_testing(positions);
+        turbos_pool::destroy_for_testing(pool);
+        ts::return_shared(vault_u1);
+        ts::end(scenario);
+    }
+
+    // C-4a: rotate_operator revokes compromised OperatorCap immediately (EOperatorRevoked)
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EOperatorRevoked)]
+    fun test_c4_rotate_operator_revokes_old_cap() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, admin_id, old_op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let admin_cap = ts::take_from_sender_by_id<VaultAdminCap>(&scenario, admin_id);
+        let old_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, old_op_id);
+
+        vault::rotate_operator(&admin_cap, &mut vault, USER2, ts::ctx(&mut scenario));
+        assert!(vault::operator_epoch(&vault) == 1, 3401);
+
+        // Old OperatorCap must now fail with EOperatorRevoked
+        vault::record_rebalance(&old_cap, &mut vault, 100, 200, 1000, ts::ctx(&mut scenario));
+
+        ts::return_to_sender(&scenario, admin_cap);
+        ts::return_to_sender(&scenario, old_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // C-4b: Strict typed rebalance custody & pinned pool validation
+    #[test]
+    fun test_c4_strict_cetus_rebalance_and_pinned_pool() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, admin_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let admin_cap = ts::take_from_sender_by_id<VaultAdminCap>(&scenario, admin_id);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let admin_share = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+
+        let g_cfg = cetus_config::new_for_testing(ts::ctx(&mut scenario));
+        let mut pool = cetus_pool::new_for_testing<SUI_TEST, USDC_TEST>(
+            balance::create_for_testing(10000),
+            balance::create_for_testing(10000),
+            ts::ctx(&mut scenario),
+        );
+        vault::pin_pool(&admin_cap, &mut vault, object::id(&pool));
+        vault::set_strict_rebalance_custody(&admin_cap, &mut vault, true);
+        assert!(vault::strict_rebalance_custody(&vault), 3411);
+
+        let (opt_old, c_a, c_b, receipt) = vault::start_rebalance<SUI_TEST, USDC_TEST, cetus_position::Position>(&op_cap, &mut vault, ts::ctx(&mut scenario));
+        option::destroy_none(opt_old);
+
+        // Test harvest_rebalance_fees during active rebalance
+        let (net_fa, net_fb) = vault::harvest_rebalance_fees(&mut vault, &receipt, coin::mint_for_testing(1000, ts::ctx(&mut scenario)), coin::mint_for_testing(500, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        assert!(coin::value(&net_fa) == 900 && coin::value(&net_fb) == 450, 3412);
+        coin::burn_for_testing(net_fa); coin::burn_for_testing(net_fb);
+
+        let new_pos = cetus_position::new_for_testing(object::id(&pool), 25000, ts::ctx(&mut scenario));
+        // Also test signed ticks straddling 0: -1200 (4294966096) to +1200 (1200)!
+        vault::finish_cetus_rebalance(&mut vault, receipt, new_pos, c_a, c_b, 4294966096u32, 1200u32, 20000, 5000, ts::ctx(&mut scenario));
+        let (tl, tu) = vault::current_ticks(&vault);
+        assert!(tl == 4294966096u32 && tu == 1200u32, 3413);
+
+        let clock = clock::create_for_testing(ts::ctx(&mut scenario));
+        let (oa, ob) = vault::withdraw_cetus_active(&mut vault, &g_cfg, &mut pool, admin_share, 1, 1, &clock, ts::ctx(&mut scenario));
+        coin::burn_for_testing(oa); coin::burn_for_testing(ob);
+        clock::destroy_for_testing(clock);
+        cetus_config::destroy_for_testing(g_cfg);
+        cetus_pool::destroy_for_testing(pool);
+        ts::return_to_sender(&scenario, admin_cap);
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // C-4c: Generic finish_rebalance blocks empty wipe of funded vault (EInsufficientLiquidity)
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EInsufficientLiquidity)]
+    fun test_c4_finish_rebalance_blocks_empty_wipe() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let s1 = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+
+        let (opt_old, stolen_a, stolen_b, receipt) = vault::start_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(&op_cap, &mut vault, ts::ctx(&mut scenario));
+        option::destroy_none(opt_old);
+        // Compromised operator tries to return option::none() + 0 coins
+        vault::finish_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(
+            &mut vault,
+            receipt,
+            option::none(),
+            coin::zero<SUI_TEST>(ts::ctx(&mut scenario)),
+            coin::zero<USDC_TEST>(ts::ctx(&mut scenario)),
+            100,
+            200,
+            1000,
+            ts::ctx(&mut scenario),
+        );
+
+        coin::burn_for_testing(stolen_a); coin::burn_for_testing(stolen_b);
+        let (a, b) = vault::withdraw(&mut vault, s1, ts::ctx(&mut scenario));
+        coin::burn_for_testing(a); coin::burn_for_testing(b);
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // H-1a: Unversioned vault fails closed until explicitly migrated via migrate_version
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EWrongVersion)]
+    fun test_h1_unversioned_vault_rejected() {
+        let mut scenario = ts::begin(ADMIN);
+        setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        vault::remove_version_for_testing(&mut vault);
+        let s = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        let (a, b) = vault::withdraw(&mut vault, s, ts::ctx(&mut scenario));
+        coin::burn_for_testing(a); coin::burn_for_testing(b);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // H-1b: migrate_version blocks version downgrade (monotonic upgrade only)
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EWrongVersion)]
+    fun test_h1_migrate_version_blocks_downgrade() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, admin_id, _op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let admin_cap = ts::take_from_sender_by_id<VaultAdminCap>(&scenario, admin_id);
+        vault::set_version_for_testing(&mut vault, 99);
+        // Attempting to downgrade from 99 back to CURRENT_VERSION (5) must abort
+        vault::migrate_version(&admin_cap, &mut vault);
+
+        ts::return_to_sender(&scenario, admin_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // H-1c: set_fee_rate checks assert_version
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EWrongVersion)]
+    fun test_h1_set_fee_rate_checks_version() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, admin_id, _op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let admin_cap = ts::take_from_sender_by_id<VaultAdminCap>(&scenario, admin_id);
+        vault::set_version_for_testing(&mut vault, 99);
+        vault::set_fee_rate(&admin_cap, &mut vault, 500);
+
+        ts::return_to_sender(&scenario, admin_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // H-2: Signed two's-complement ticks reject inverted (+100, -100) and accept (-1200, +1200)
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EInvalidTicks)]
+    fun test_h2_inverted_signed_ticks_rejected() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        // lower = +100 (100u32), upper = -100 (4294967196u32) -> previously passed unsigned `<`, must now abort!
+        vault::record_rebalance(&op_cap, &mut vault, 100u32, 4294967196u32, 1000, ts::ctx(&mut scenario));
+
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // H-3 & L-1: u256 math handles huge u128 liquidity without overflow & allows idle-only dust withdrawals
+    #[test]
+    fun test_h3_u256_math_and_l1_dust_idle_withdrawal() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let mut admin_share = vault::deposit(&mut vault, coin::mint_for_testing(5_000_000, ts::ctx(&mut scenario)), coin::mint_for_testing(5_000_000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+
+        let g_cfg = cetus_config::new_for_testing(ts::ctx(&mut scenario));
+        let mut pool = cetus_pool::new_for_testing<SUI_TEST, USDC_TEST>(
+            balance::create_for_testing(10_000_000),
+            balance::create_for_testing(10_000_000),
+            ts::ctx(&mut scenario),
+        );
+        // Very small active position liquidity (100) vs large total_shares (10,000,000) + large idle (5,000,000)
+        vault::deposit_position(&op_cap, &mut vault, cetus_position::new_for_testing(object::id(&pool), 100, ts::ctx(&mut scenario)));
+        let clock = clock::create_for_testing(ts::ctx(&mut scenario));
+
+        // Split 1000 shares (liq_to_remove = 1000 * 100 / 10,000,000 = 0, but idle_out = 500 each!)
+        let dust_share = vault::split_share(&mut admin_share, 1000, ts::ctx(&mut scenario));
+        let (da, db) = vault::withdraw_cetus_active(&mut vault, &g_cfg, &mut pool, dust_share, 500, 500, &clock, ts::ctx(&mut scenario));
+        assert!(coin::value(&da) == 500 && coin::value(&db) == 500, 3501);
+        coin::burn_for_testing(da); coin::burn_for_testing(db);
+
+        let (aa, ab) = vault::withdraw_cetus_active(&mut vault, &g_cfg, &mut pool, admin_share, 1, 1, &clock, ts::ctx(&mut scenario));
+        coin::burn_for_testing(aa); coin::burn_for_testing(ab);
+        clock::destroy_for_testing(clock);
+        cetus_config::destroy_for_testing(g_cfg);
+        cetus_pool::destroy_for_testing(pool);
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // H-5: assert_min_balance enforces slippage floor
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::ESlippageExceeded)]
+    fun test_h5_assert_min_balance_reverts_below_min() {
+        let bal = balance::create_for_testing<SUI_TEST>(99);
+        vault::assert_min_balance(&bal, 100);
+        balance::destroy_for_testing(bal);
+    }
+
+    // L-2: create_vault rejects @0x0 fee_treasury
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EInvalidTreasury)]
+    fun test_l2_zero_treasury_rejected() {
+        let mut scenario = ts::begin(ADMIN);
+        ts::next_tx(&mut scenario, ADMIN);
+        vault::create_vault<SUI_TEST, USDC_TEST>(1000, @0x0, ts::ctx(&mut scenario));
         ts::end(scenario);
     }
 }

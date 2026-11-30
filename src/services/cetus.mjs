@@ -320,32 +320,21 @@ export class CetusService {
   }
 
   /**
-   * Simulates zero-gas fee inspection on a Vault-custodied Cetus Position via Sui gRPC.
+   * Simulates zero-gas fee inspection on a Vault-custodied Cetus Position via Sui gRPC
+   * using safe `vault::compound_cetus_fees` (no public `borrow_position`).
    */
-  async getVaultAccruedFees(vaultId, pool, vaultPackageId = SUI_CONFIG.vault.packageId, senderAddress = SUI_CONFIG.feeTreasuryAddress) {
+  async getVaultAccruedFees(vaultId, pool, vaultPackageId = SUI_CONFIG.vault.callPackageId || SUI_CONFIG.vault.packageId, senderAddress = SUI_CONFIG.feeTreasuryAddress) {
     if (!this.grpcClient || !vaultId || !pool?.objectId) return null;
 
     try {
-      const cetusCallPkg = this.contracts.publishedAt || this.contracts.packageId;
-      const posType = `${this.contracts.packageId}::position::Position`;
       const tx = new Transaction();
       tx.setSender(senderAddress);
 
-      const [pos] = tx.moveCall({
-        target: `${vaultPackageId}::vault::borrow_position`,
-        typeArguments: [pool.coinTypeA, pool.coinTypeB, posType],
-        arguments: [tx.object(vaultId)]
-      });
-      const [fA, fB] = tx.moveCall({
-        target: `${cetusCallPkg}::pool::collect_fee`,
+      tx.moveCall({
+        target: `${vaultPackageId}::vault::compound_cetus_fees`,
         typeArguments: [pool.coinTypeA, pool.coinTypeB],
-        arguments: [tx.object(this.contracts.globalConfigId), tx.object(pool.objectId), pos, tx.pure.bool(true)]
+        arguments: [tx.object(vaultId), tx.object(this.contracts.globalConfigId), tx.object(pool.objectId)]
       });
-      tx.moveCall({ target: '0x2::balance::value', typeArguments: [pool.coinTypeA], arguments: [fA] });
-      tx.moveCall({ target: '0x2::balance::value', typeArguments: [pool.coinTypeB], arguments: [fB] });
-      const [cA] = tx.moveCall({ target: '0x2::coin::from_balance', typeArguments: [pool.coinTypeA], arguments: [fA] });
-      const [cB] = tx.moveCall({ target: '0x2::coin::from_balance', typeArguments: [pool.coinTypeB], arguments: [fB] });
-      tx.transferObjects([cA, cB], senderAddress);
 
       const sim = await this.grpcClient.simulateTransaction({
         transaction: tx,
@@ -363,8 +352,8 @@ export class CetusService {
         return val;
       };
 
-      const feeRawA = decodeU64(sim?.commandResults?.[2]?.returnValues?.[0]?.bcs);
-      const feeRawB = decodeU64(sim?.commandResults?.[3]?.returnValues?.[0]?.bcs);
+      const feeRawA = decodeU64(sim?.commandResults?.[0]?.returnValues?.[0]?.bcs);
+      const feeRawB = decodeU64(sim?.commandResults?.[0]?.returnValues?.[1]?.bcs);
       const isCoinASui = pool.coinTypeA?.endsWith('::sui::SUI');
       const suiRaw = isCoinASui ? feeRawA : feeRawB;
       const usdcRaw = isCoinASui ? feeRawB : feeRawA;

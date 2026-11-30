@@ -96,7 +96,9 @@ export function calculateRangeMetrics(
 
   // Percentage position within the band: 0% = min boundary, 50% = middle, 100% = max boundary
   let progressPct;
-  if (isBelow) {
+  if (totalSpan <= 0) {
+    progressPct = isBelow ? 0 : 100;
+  } else if (isBelow) {
     progressPct = 0;
   } else if (isAbove) {
     progressPct = 100;
@@ -105,8 +107,8 @@ export function calculateRangeMetrics(
   }
 
   // Distance to nearest boundary as % of total span
-  const distanceToLowerPct = Math.max(0, ((currentPrice - minP) / totalSpan) * 100);
-  const distanceToUpperPct = Math.max(0, ((maxP - currentPrice) / totalSpan) * 100);
+  const distanceToLowerPct = totalSpan > 0 ? Math.max(0, ((currentPrice - minP) / totalSpan) * 100) : 0;
+  const distanceToUpperPct = totalSpan > 0 ? Math.max(0, ((maxP - currentPrice) / totalSpan) * 100) : 0;
   const nearestBoundaryDistancePct = Math.min(distanceToLowerPct, distanceToUpperPct);
 
   // Drift trigger: either out of range, or distance to nearest boundary is within drift threshold
@@ -141,8 +143,9 @@ export function computeTargetTickRange(
   decimalsB = 6,
   isCoinASui = true
 ) {
-  const targetLowerPrice = currentPrice * (1 - bandWidthPct / 100);
-  const targetUpperPrice = currentPrice * (1 + bandWidthPct / 100);
+  const safeBandPct = Math.max(0.1, Number(bandWidthPct) || 10);
+  const targetLowerPrice = currentPrice * Math.max(0.01, 1 - safeBandPct / 100);
+  const targetUpperPrice = currentPrice * (1 + safeBandPct / 100);
 
   // When Pool CoinA is USDC and CoinB is SUI, pool price = 1 / suiPriceUsd
   const poolLowPrice = isCoinASui ? targetLowerPrice : (1 / targetUpperPrice);
@@ -161,14 +164,8 @@ export function computeTargetTickRange(
 
 /**
  * Computes exact token amounts needed to achieve 100% liquidity utilization in the new range,
- * and determines the swap required between Token A (SUI) and Token B (USDC).
- * 
- * @param {number} totalAmountA Available Coin A (human units, e.g. SUI)
- * @param {number} totalAmountB Available Coin B (human units, e.g. USDC)
- * @param {number} currentPrice Current spot price (USDC per SUI)
- * @param {number} targetLowerPrice Target lower boundary price
- * @param {number} targetUpperPrice Target upper boundary price
- * @param {number} swapFeeRate e.g. 0.0005 (0.05%)
+ * and determines the fee-adjusted swap required between Token A (SUI) and Token B (USDC).
+ * Handles both in-range and out-of-range spot prices safely without NaN/negative ratios.
  */
 export function calculateOptimalSwapForRebalance(
   totalAmountA,
@@ -178,39 +175,71 @@ export function calculateOptimalSwapForRebalance(
   targetUpperPrice,
   swapFeeRate = 0.0005
 ) {
-  const sqrtP = Math.sqrt(currentPrice);
+  const amtA = Math.max(0, Number(totalAmountA) || 0);
+  const amtB = Math.max(0, Number(totalAmountB) || 0);
+  const price = Math.max(1e-12, Number(currentPrice) || 0);
+  const fee = Math.min(0.1, Math.max(0, Number(swapFeeRate) || 0));
+  const totalValueUsd = amtA * price + amtB;
+
+  // Out-of-range below lower bound: position requires 100% Token A
+  if (price <= targetLowerPrice) {
+    const swapDirection = amtB > 0 ? 'B_TO_A' : 'NONE';
+    const swapAmount = amtB > 0 ? amtB : 0;
+    const estimatedReceiveAmount = amtB > 0 ? (amtB / price) * (1 - fee) : 0;
+    return {
+      targetRatioBToA: 0,
+      targetA: amtA + estimatedReceiveAmount,
+      targetB: 0,
+      totalValueUsd,
+      swapDirection,
+      swapAmount,
+      estimatedReceiveAmount
+    };
+  }
+
+  // Out-of-range above upper bound: position requires 100% Token B
+  if (price >= targetUpperPrice) {
+    const swapDirection = amtA > 0 ? 'A_TO_B' : 'NONE';
+    const swapAmount = amtA > 0 ? amtA : 0;
+    const estimatedReceiveAmount = amtA > 0 ? amtA * price * (1 - fee) : 0;
+    return {
+      targetRatioBToA: Infinity,
+      targetA: 0,
+      targetB: amtB + estimatedReceiveAmount,
+      totalValueUsd,
+      swapDirection,
+      swapAmount,
+      estimatedReceiveAmount
+    };
+  }
+
+  const sqrtP = Math.sqrt(price);
   const sqrtPl = Math.sqrt(targetLowerPrice);
   const sqrtPu = Math.sqrt(targetUpperPrice);
 
   // Target ratio R = delta_B / delta_A in human units
   const R = ((sqrtP - sqrtPl) * sqrtP * sqrtPu) / (sqrtPu - sqrtP);
 
-  // Total current value denominated in Token B (USDC)
-  const totalValueUsd = totalAmountA * currentPrice + totalAmountB;
-
-  // Desired token A and token B allocations
-  const targetA = totalValueUsd / (currentPrice + R);
+  // Desired token A and token B allocations (spot reference)
+  const targetA = totalValueUsd / (price + R);
   const targetB = R * targetA;
 
-  let swapDirection = null; // 'A_TO_B' or 'B_TO_A' or 'NONE'
+  let swapDirection = 'NONE';
   let swapAmount = 0;
   let estimatedReceiveAmount = 0;
 
-  if (totalAmountA > targetA) {
-    // Excess Token A: Sell Token A to get Token B
+  if (amtA > targetA && amtA > 0) {
+    // Fee-adjusted exact swap A -> B so (amtA - dx) * R == amtB + dx * price * (1 - fee)
     swapDirection = 'A_TO_B';
-    const rawSwapA = totalAmountA - targetA;
-    // Account for swap fee on incoming tokens
-    swapAmount = rawSwapA;
-    estimatedReceiveAmount = swapAmount * currentPrice * (1 - swapFeeRate);
-  } else if (totalAmountB > targetB) {
-    // Excess Token B: Sell Token B to get Token A
+    const denom = R + price * (1 - fee);
+    swapAmount = Math.min(amtA, Math.max(0, (amtA * R - amtB) / denom));
+    estimatedReceiveAmount = swapAmount * price * (1 - fee);
+  } else if (amtB > targetB && amtB > 0) {
+    // Fee-adjusted exact swap B -> A so (amtB - dy) / R == amtA + (dy / price) * (1 - fee)
     swapDirection = 'B_TO_A';
-    const rawSwapB = totalAmountB - targetB;
-    swapAmount = rawSwapB;
-    estimatedReceiveAmount = (swapAmount / currentPrice) * (1 - swapFeeRate);
-  } else {
-    swapDirection = 'NONE';
+    const denom = 1 + (R / price) * (1 - fee);
+    swapAmount = Math.min(amtB, Math.max(0, (amtB - amtA * R) / denom));
+    estimatedReceiveAmount = (swapAmount / price) * (1 - fee);
   }
 
   return {
@@ -336,18 +365,21 @@ export function computeDynamicClmmApr(
 
 /**
  * Computes USD value of 1 raw unit of CLMM liquidity L across [lowerPrice, upperPrice]
- * at spotPrice (USDC per SUI, SUI decimals=9, USDC decimals=6). Scale-invariant in token order.
+ * at spotPrice (quote per base). Defaults to SUI(9)/USDC(6) decimals.
  */
-export function computeUsdPerLiquidityUnit(spotPrice, lowerPrice, upperPrice) {
+export function computeUsdPerLiquidityUnit(spotPrice, lowerPrice, upperPrice, decimalsA = 9, decimalsB = 6) {
   if (!(spotPrice > 0 && lowerPrice > 0 && upperPrice > lowerPrice && spotPrice > lowerPrice && spotPrice < upperPrice)) {
     return 0;
   }
-  const sqrtP = Math.sqrt(spotPrice / 1000);
-  const sqrtPl = Math.sqrt(lowerPrice / 1000);
-  const sqrtPu = Math.sqrt(upperPrice / 1000);
-  const suiPerL = (1 / sqrtP - 1 / sqrtPu) / 1e9;
-  const usdcPerL = (sqrtP - sqrtPl) / 1e6;
-  return suiPerL * spotPrice + usdcPerL;
+  const scaleA = 10 ** decimalsA;
+  const scaleB = 10 ** decimalsB;
+  const decimalFactor = scaleA / scaleB;
+  const sqrtP = Math.sqrt(spotPrice / decimalFactor);
+  const sqrtPl = Math.sqrt(lowerPrice / decimalFactor);
+  const sqrtPu = Math.sqrt(upperPrice / decimalFactor);
+  const basePerL = (1 / sqrtP - 1 / sqrtPu) / scaleA;
+  const quotePerL = (sqrtP - sqrtPl) / scaleB;
+  return basePerL * spotPrice + quotePerL;
 }
 
 /**
@@ -455,169 +487,305 @@ export function getPositionTokenAmounts(liquidityStr, currentSqrtPriceX64Str, lo
 }
 
 /**
- * Computes an exact Cetus flash_swap + add_liquidity_fix_coin execution plan in raw base units
- * so both CoinA and CoinB repayments fit safely within post-swap Vault balances.
+ * Computes an exact Cetus/Turbos flash_swap + add_liquidity execution plan in raw base units
+ * using BigInt/BigNumber precision, analytical tick-boundary detection (no probeLiq truncation),
+ * post-removal active pool depth adjustment, and iterative fee+price-impact swap sizing.
  */
 export function computeCetusFlashSwapAndAddPlan({
   rawCoinA,
   rawCoinB,
   poolSqrtPriceX64,
   poolLiquidity = null,
+  subtractPoolLiquidity = 0n,
   lowerTick,
   upperTick,
-  feeRateBps = 500, // Cetus fee_rate units: 500 = 0.05%, 2500 = 0.25% (denominator 1e6)
+  feeRateBps = 500, // Cetus/Turbos fee_rate units: 500 = 0.05%, 2500 = 0.25% (denominator 1e6)
   safetyBufferPct = 1.0,
-  slippagePct = 1.5
+  slippagePct = 1.5,
+  targetExtraRatioA = 0, // Optional extra CoinA per unit of LP CoinA (e.g. idleA / posA)
+  targetExtraRatioB = 0, // Optional extra CoinB per unit of LP CoinB (e.g. idleB / posB)
+  reserveIdleAToPosInB = 0, // Optional idleA / vaultPosInB (handles out-of-range posA == 0 && idleA > 0)
+  reserveIdleBToPosInB = 0  // Optional idleB / vaultPosInB (handles out-of-range posB == 0 && idleB > 0)
 }) {
-  const amtA = Number(rawCoinA || 0n);
-  const amtB = Number(rawCoinB || 0n);
+  const rawA = BigInt(rawCoinA || 0n);
+  const rawB = BigInt(rawCoinB || 0n);
+  const amtABN = new BigNumber(rawA.toString());
+  const amtBBN = new BigNumber(rawB.toString());
   const q64 = new BigNumber(2).pow(64);
-  const curSqrtFloat = new BigNumber(String(poolSqrtPriceX64)).dividedBy(q64);
+  const curSqrtBN = new BN(String(poolSqrtPriceX64));
   const lowerSqrtBN = TickMath.tickIndexToSqrtPriceX64(Number(lowerTick));
   const upperSqrtBN = TickMath.tickIndexToSqrtPriceX64(Number(upperTick));
 
-  // Probe exact raw CoinA/CoinB ratio for this tick range at current sqrtPrice
-  const curSqrtBN = new BN(String(poolSqrtPriceX64));
-  const probeLiq = new BN('1000000000000');
-  const ref = ClmmPoolUtil.getCoinAmountFromLiquidity(probeLiq, curSqrtBN, lowerSqrtBN, upperSqrtBN, false);
-  const refA = Number(ref.coinA.toString());
-  const refB = Number(ref.coinB.toString());
+  const curSqrtFloatBN = new BigNumber(String(poolSqrtPriceX64)).dividedBy(q64);
+  const lowerSqrtFloatBN = new BigNumber(lowerSqrtBN.toString()).dividedBy(q64);
+  const upperSqrtFloatBN = new BigNumber(upperSqrtBN.toString()).dividedBy(q64);
+  const rawPriceBPerABN = curSqrtFloatBN.multipliedBy(curSqrtFloatBN);
+  const rawPriceBPerA = rawPriceBPerABN.toNumber();
+  const feeDecimal = Math.min(0.1, Math.max(0, Number(feeRateBps) / 1_000_000));
 
-  // Pool raw exchange rate: 1 raw CoinA = rawPriceBPerA raw CoinB
-  const rawPriceBPerA = curSqrtFloat.multipliedBy(curSqrtFloat).toNumber();
-  const feeDecimal = Number(feeRateBps) / 1_000_000;
-  const L = poolLiquidity ? Number(poolLiquidity) : 0;
+  // Subtract active liquidity removed from the same pool prior to swapping (e.g., in-range rebalance)
+  const rawPoolL = poolLiquidity ? BigInt(poolLiquidity) : 0n;
+  const subL = BigInt(subtractPoolLiquidity || 0n);
+  const effectiveLBig = rawPoolL > subL ? rawPoolL - subL : 0n;
+  const LBN = new BigNumber(effectiveLBig.toString());
+  const hasDepth = LBN.gt(0);
 
-  // Estimate post-swap sqrtPrice & CoinA/CoinB outputs accounting for finite pool depth L
-  const estimatePostSwap = (isA2B, swapInRaw) => {
-    const netIn = swapInRaw * (1 - feeDecimal);
-    if (L > 0) {
-      const s0 = curSqrtFloat.toNumber();
+  // Analytical target ratio B/A at a given sqrtPrice, including any pro-rata idle reserve demand
+  const computeTargetRatioBPerA = (sqrtBN) => {
+    let lpA = new BigNumber(0);
+    let lpB = new BigNumber(0);
+    if (sqrtBN.lte(lowerSqrtFloatBN)) {
+      lpA = new BigNumber(1).dividedBy(lowerSqrtFloatBN).minus(new BigNumber(1).dividedBy(upperSqrtFloatBN));
+    } else if (sqrtBN.gte(upperSqrtFloatBN)) {
+      lpB = upperSqrtFloatBN.minus(lowerSqrtFloatBN);
+    } else {
+      lpA = new BigNumber(1).dividedBy(sqrtBN).minus(new BigNumber(1).dividedBy(upperSqrtFloatBN));
+      lpB = sqrtBN.minus(lowerSqrtFloatBN);
+    }
+    const priceHere = sqrtBN.multipliedBy(sqrtBN);
+    const lpValInB = lpA.multipliedBy(priceHere).plus(lpB);
+
+    const totalNeedA = lpA.multipliedBy(1 + Math.max(0, Number(targetExtraRatioA) || 0))
+      .plus(lpValInB.multipliedBy(Math.max(0, Number(reserveIdleAToPosInB) || 0)));
+    const totalNeedB = lpB.multipliedBy(1 + Math.max(0, Number(targetExtraRatioB) || 0))
+      .plus(lpValInB.multipliedBy(Math.max(0, Number(reserveIdleBToPosInB) || 0)));
+
+    if (totalNeedA.lte(0) && totalNeedB.gt(0)) return { onlyA: false, onlyB: true, ratio: new BigNumber(Infinity) };
+    if (totalNeedB.lte(0) && totalNeedA.gt(0)) return { onlyA: true, onlyB: false, ratio: new BigNumber(0) };
+    return { onlyA: false, onlyB: false, ratio: totalNeedB.dividedBy(totalNeedA) };
+  };
+
+  // Estimate post-swap sqrtPrice & output using exact BigNumber math
+  const estimatePostSwap = (isA2B, swapInBN) => {
+    const netIn = swapInBN.multipliedBy(1 - feeDecimal);
+    if (netIn.lte(0)) {
+      return { postSqrtBN: curSqrtFloatBN, outBN: new BigNumber(0) };
+    }
+    if (hasDepth) {
       if (isA2B) {
-        const s1 = (L * s0) / (L + netIn * s0);
-        const dyOut = L * (s0 - s1);
-        return { postSqrt: s1, outRaw: Math.max(0, dyOut) };
+        const denom = LBN.plus(netIn.multipliedBy(curSqrtFloatBN));
+        const s1 = LBN.multipliedBy(curSqrtFloatBN).dividedBy(denom);
+        const dyOut = LBN.multipliedBy(curSqrtFloatBN.minus(s1));
+        return { postSqrtBN: s1, outBN: BigNumber.max(0, dyOut) };
       } else {
-        const s1 = s0 + netIn / L;
-        const dxOut = L * (1 / s0 - 1 / s1);
-        return { postSqrt: s1, outRaw: Math.max(0, dxOut) };
+        const s1 = curSqrtFloatBN.plus(netIn.dividedBy(LBN));
+        const dxOut = LBN.multipliedBy(
+          new BigNumber(1).dividedBy(curSqrtFloatBN).minus(new BigNumber(1).dividedBy(s1))
+        );
+        return { postSqrtBN: s1, outBN: BigNumber.max(0, dxOut) };
       }
     }
     return isA2B
-      ? { postSqrt: curSqrtFloat.toNumber(), outRaw: netIn * rawPriceBPerA }
-      : { postSqrt: curSqrtFloat.toNumber(), outRaw: netIn / rawPriceBPerA };
+      ? { postSqrtBN: curSqrtFloatBN, outBN: netIn.multipliedBy(rawPriceBPerABN) }
+      : { postSqrtBN: curSqrtFloatBN, outBN: netIn.dividedBy(rawPriceBPerABN) };
+  };
+
+  const clampBigInt = (bnVal, maxBig) => {
+    if (!bnVal || !bnVal.isFinite() || bnVal.lte(0)) return 0n;
+    const floored = BigInt(bnVal.integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
+    if (floored <= 0n) return 0n;
+    return floored > maxBig ? maxBig : floored;
   };
 
   let a2b = null;
   let swapAmountRaw = 0n;
-  let estSwapOut = 0;
-  let estA = amtA;
-  let estB = amtB;
-  let postSqrtFloat = curSqrtFloat.toNumber();
+  let estSwapOutBN = new BigNumber(0);
+  let estABN = amtABN;
+  let estBBN = amtBBN;
+  let postSqrtFloatBN = curSqrtFloatBN;
   let postSqrtX64BN = curSqrtBN;
 
-  if (refA === 0 && refB > 0) {
-    if (amtA > 0) {
+  const initialTarget = computeTargetRatioBPerA(curSqrtFloatBN);
+
+  if (initialTarget.onlyB) {
+    if (rawA > 0n) {
       a2b = true;
-      swapAmountRaw = BigInt(Math.floor(amtA));
-      const est = estimatePostSwap(true, amtA);
-      estSwapOut = est.outRaw;
-      estA = 0;
-      estB = amtB + est.outRaw;
-      postSqrtFloat = est.postSqrt;
-      postSqrtX64BN = new BN(new BigNumber(est.postSqrt).multipliedBy(q64).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
+      swapAmountRaw = rawA;
+      const est = estimatePostSwap(true, amtABN);
+      estSwapOutBN = est.outBN;
+      estABN = new BigNumber(0);
+      estBBN = amtBBN.plus(est.outBN);
+      postSqrtFloatBN = est.postSqrtBN;
+      postSqrtX64BN = new BN(est.postSqrtBN.multipliedBy(q64).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
     }
-  } else if (refB === 0 && refA > 0) {
-    if (amtB > 0) {
+  } else if (initialTarget.onlyA) {
+    if (rawB > 0n) {
       a2b = false;
-      swapAmountRaw = BigInt(Math.floor(amtB));
-      const est = estimatePostSwap(false, amtB);
-      estSwapOut = est.outRaw;
-      estA = amtA + est.outRaw;
-      estB = 0;
-      postSqrtFloat = est.postSqrt;
-      postSqrtX64BN = new BN(new BigNumber(est.postSqrt).multipliedBy(q64).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
+      swapAmountRaw = rawB;
+      const est = estimatePostSwap(false, amtBBN);
+      estSwapOutBN = est.outBN;
+      estABN = amtABN.plus(est.outBN);
+      estBBN = new BigNumber(0);
+      postSqrtFloatBN = est.postSqrtBN;
+      postSqrtX64BN = new BN(est.postSqrtBN.multipliedBy(q64).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
     }
-  } else if (refA > 0 && refB > 0) {
-    const needRatioBToA = refB / refA;
-    const totalValInB = amtA * rawPriceBPerA + amtB;
-    const targetA = totalValInB / (rawPriceBPerA + needRatioBToA);
+  } else {
+    const initR = initialTarget.ratio;
+    const totalValInB = amtABN.multipliedBy(rawPriceBPerABN).plus(amtBBN);
+    const spotTargetA = totalValInB.dividedBy(rawPriceBPerABN.plus(initR));
 
-    // Cap swap so post-swap spot stays inside [lowerTick, upperTick] even in shallow pools
-    const lowerSqrtFloat = new BigNumber(lowerSqrtBN.toString()).dividedBy(q64).toNumber();
-    const upperSqrtFloat = new BigNumber(upperSqrtBN.toString()).dividedBy(q64).toNumber();
-    const s0 = curSqrtFloat.toNumber();
-
-    if (amtA > targetA * 1.005) {
-      let dx = Math.floor(amtA - targetA);
-      if (L > 0 && s0 > lowerSqrtFloat) {
-        const maxDxInBand = Math.floor(L * (1 / lowerSqrtFloat - 1 / s0) * 0.5);
-        if (maxDxInBand > 0) dx = Math.min(dx, maxDxInBand);
+    if (amtABN.gt(spotTargetA.multipliedBy(1.005)) && rawA > 0n) {
+      // Iterative fee + price-impact solver for A -> B
+      let maxDxBN = amtABN;
+      if (hasDepth && curSqrtFloatBN.gt(lowerSqrtFloatBN)) {
+        const halfBandDx = LBN.multipliedBy(
+          new BigNumber(1).dividedBy(lowerSqrtFloatBN).minus(new BigNumber(1).dividedBy(curSqrtFloatBN))
+        ).multipliedBy(0.5);
+        if (halfBandDx.gt(0)) maxDxBN = BigNumber.min(maxDxBN, halfBandDx);
       }
-      if (dx > 0) {
+      let dxBN = BigNumber.min(
+        maxDxBN,
+        BigNumber.max(0, amtABN.multipliedBy(initR).minus(amtBBN).dividedBy(initR.plus(rawPriceBPerABN.multipliedBy(1 - feeDecimal))))
+      );
+      for (let iter = 0; iter < 6; iter++) {
+        const est = estimatePostSwap(true, dxBN);
+        const postTarget = computeTargetRatioBPerA(est.postSqrtBN);
+        if (postTarget.onlyA) {
+          dxBN = dxBN.multipliedBy(0.5);
+          continue;
+        }
+        const Rpost = postTarget.onlyB ? initR : postTarget.ratio;
+        const effPrice = dxBN.gt(0) ? est.outBN.dividedBy(dxBN) : rawPriceBPerABN.multipliedBy(1 - feeDecimal);
+        const nextDx = BigNumber.min(
+          maxDxBN,
+          BigNumber.max(0, amtABN.multipliedBy(Rpost).minus(amtBBN).dividedBy(Rpost.plus(effPrice)))
+        );
+        dxBN = dxBN.multipliedBy(0.4).plus(nextDx.multipliedBy(0.6));
+      }
+      const dxBig = clampBigInt(dxBN, rawA);
+      if (dxBig > 0n) {
         a2b = true;
-        swapAmountRaw = BigInt(dx);
-        const est = estimatePostSwap(true, dx);
-        estSwapOut = est.outRaw;
-        estA = amtA - dx;
-        estB = amtB + est.outRaw;
-        postSqrtFloat = est.postSqrt;
-        postSqrtX64BN = new BN(new BigNumber(est.postSqrt).multipliedBy(q64).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
+        swapAmountRaw = dxBig;
+        const dxFinalBN = new BigNumber(dxBig.toString());
+        const est = estimatePostSwap(true, dxFinalBN);
+        estSwapOutBN = est.outBN;
+        estABN = amtABN.minus(dxFinalBN);
+        estBBN = amtBBN.plus(est.outBN);
+        postSqrtFloatBN = est.postSqrtBN;
+        postSqrtX64BN = new BN(est.postSqrtBN.multipliedBy(q64).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
       }
-    } else if (amtA < targetA * 0.995 && amtB > 0) {
-      const targetB = targetA * needRatioBToA;
-      let dy = Math.floor(Math.max(0, amtB - targetB));
-      if (L > 0 && upperSqrtFloat > s0) {
-        const maxDyInBand = Math.floor(L * (upperSqrtFloat - s0) * 0.5);
-        if (maxDyInBand > 0) dy = Math.min(dy, maxDyInBand);
+    } else if (amtABN.lt(spotTargetA.multipliedBy(0.995)) && rawB > 0n) {
+      // Iterative fee + price-impact solver for B -> A
+      let maxDyBN = amtBBN;
+      if (hasDepth && upperSqrtFloatBN.gt(curSqrtFloatBN)) {
+        const halfBandDy = LBN.multipliedBy(upperSqrtFloatBN.minus(curSqrtFloatBN)).multipliedBy(0.5);
+        if (halfBandDy.gt(0)) maxDyBN = BigNumber.min(maxDyBN, halfBandDy);
       }
-      if (dy > 0) {
+      let dyBN = BigNumber.min(
+        maxDyBN,
+        BigNumber.max(0, amtBBN.minus(amtABN.multipliedBy(initR)).dividedBy(
+          new BigNumber(1).plus(initR.dividedBy(rawPriceBPerABN).multipliedBy(1 - feeDecimal))
+        ))
+      );
+      for (let iter = 0; iter < 6; iter++) {
+        const est = estimatePostSwap(false, dyBN);
+        const postTarget = computeTargetRatioBPerA(est.postSqrtBN);
+        if (postTarget.onlyB) {
+          dyBN = dyBN.multipliedBy(0.5);
+          continue;
+        }
+        const Rpost = postTarget.onlyA ? initR : postTarget.ratio;
+        const effInvPrice = dyBN.gt(0) ? est.outBN.dividedBy(dyBN) : new BigNumber(1 - feeDecimal).dividedBy(rawPriceBPerABN);
+        const nextDy = BigNumber.min(
+          maxDyBN,
+          BigNumber.max(0, amtBBN.minus(amtABN.multipliedBy(Rpost)).dividedBy(
+            new BigNumber(1).plus(Rpost.multipliedBy(effInvPrice))
+          ))
+        );
+        dyBN = dyBN.multipliedBy(0.4).plus(nextDy.multipliedBy(0.6));
+      }
+      const dyBig = clampBigInt(dyBN, rawB);
+      if (dyBig > 0n) {
         a2b = false;
-        swapAmountRaw = BigInt(dy);
-        const est = estimatePostSwap(false, dy);
-        estSwapOut = est.outRaw;
-        estA = amtA + est.outRaw;
-        estB = amtB - dy;
-        postSqrtFloat = est.postSqrt;
-        postSqrtX64BN = new BN(new BigNumber(est.postSqrt).multipliedBy(q64).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
+        swapAmountRaw = dyBig;
+        const dyFinalBN = new BigNumber(dyBig.toString());
+        const est = estimatePostSwap(false, dyFinalBN);
+        estSwapOutBN = est.outBN;
+        estABN = amtABN.plus(est.outBN);
+        estBBN = amtBBN.minus(dyFinalBN);
+        postSqrtFloatBN = est.postSqrtBN;
+        postSqrtX64BN = new BN(est.postSqrtBN.multipliedBy(q64).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
       }
     }
   }
 
-  // Pick limiting coin for add_liquidity_fix_coin using post-swap sqrtPrice
+  // Pick limiting coin for add_liquidity_fix_coin using post-swap sqrtPrice (BigInt-safe)
   const factor = Math.max(0.5, 1 - safetyBufferPct / 100);
-  const safeMaxA = Math.floor(estA * factor);
-  const safeMaxB = Math.floor(estB * factor);
+  const safeMaxABig = BigInt(BigNumber.max(0, estABN.multipliedBy(factor)).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
+  const safeMaxBBig = BigInt(BigNumber.max(0, estBBN.multipliedBy(factor)).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
 
-  const postRef = ClmmPoolUtil.getCoinAmountFromLiquidity(probeLiq, postSqrtX64BN, lowerSqrtBN, upperSqrtBN, false);
-  const postRefA = Number(postRef.coinA.toString());
-  const postRefB = Number(postRef.coinB.toString());
+  const postOnlyA = postSqrtX64BN.lte(lowerSqrtBN);
+  const postOnlyB = postSqrtX64BN.gte(upperSqrtBN);
 
-  let isFixA = postRefB === 0;
-  let redeployFixAmount = isFixA ? BigInt(safeMaxA) : BigInt(safeMaxB);
+  let isFixA = postOnlyA;
+  let redeployFixAmount = isFixA ? safeMaxABig : safeMaxBBig;
+  let estimatedDeltaLiquidity = 0n;
+  let expectedDeployA = isFixA ? safeMaxABig : 0n;
+  let expectedDeployB = isFixA ? 0n : safeMaxBBig;
 
-  if (postRefA > 0 && postRefB > 0) {
-    if (safeMaxA > 0) {
+  if (!postOnlyA && !postOnlyB) {
+    if (safeMaxABig > 0n) {
       const testFixA = ClmmPoolUtil.estLiquidityAndcoinAmountFromOneAmounts(
         Number(lowerTick),
         Number(upperTick),
-        new BN(String(safeMaxA)),
+        new BN(safeMaxABig.toString()),
         true,
         true,
         0,
         postSqrtX64BN
       );
-      if (Number(testFixA.coinAmountB.toString()) <= safeMaxB) {
+      const reqBForFixA = BigInt(testFixA.coinAmountB.toString());
+      if (reqBForFixA <= safeMaxBBig) {
         isFixA = true;
-        redeployFixAmount = BigInt(safeMaxA);
-      } else {
+        redeployFixAmount = safeMaxABig;
+        estimatedDeltaLiquidity = BigInt(testFixA.liquidityAmount.toString());
+        expectedDeployA = BigInt(testFixA.coinAmountA.toString());
+        expectedDeployB = reqBForFixA;
+      } else if (safeMaxBBig > 0n) {
         isFixA = false;
-        redeployFixAmount = BigInt(safeMaxB);
+        redeployFixAmount = safeMaxBBig;
+        const testFixB = ClmmPoolUtil.estLiquidityAndcoinAmountFromOneAmounts(
+          Number(lowerTick),
+          Number(upperTick),
+          new BN(safeMaxBBig.toString()),
+          false,
+          true,
+          0,
+          postSqrtX64BN
+        );
+        estimatedDeltaLiquidity = BigInt(testFixB.liquidityAmount.toString());
+        expectedDeployA = BigInt(testFixB.coinAmountA.toString());
+        expectedDeployB = BigInt(testFixB.coinAmountB.toString());
       }
-    } else {
+    } else if (safeMaxBBig > 0n) {
       isFixA = false;
-      redeployFixAmount = BigInt(safeMaxB);
+      redeployFixAmount = safeMaxBBig;
+      const testFixB = ClmmPoolUtil.estLiquidityAndcoinAmountFromOneAmounts(
+        Number(lowerTick),
+        Number(upperTick),
+        new BN(safeMaxBBig.toString()),
+        false,
+        true,
+        0,
+        postSqrtX64BN
+      );
+      estimatedDeltaLiquidity = BigInt(testFixB.liquidityAmount.toString());
+      expectedDeployA = BigInt(testFixB.coinAmountA.toString());
+      expectedDeployB = BigInt(testFixB.coinAmountB.toString());
     }
+  } else if (redeployFixAmount > 0n) {
+    const estSingle = ClmmPoolUtil.estLiquidityAndcoinAmountFromOneAmounts(
+      Number(lowerTick),
+      Number(upperTick),
+      new BN(redeployFixAmount.toString()),
+      isFixA,
+      true,
+      0,
+      postSqrtX64BN
+    );
+    estimatedDeltaLiquidity = BigInt(estSingle.liquidityAmount.toString());
+    expectedDeployA = BigInt(estSingle.coinAmountA.toString());
+    expectedDeployB = BigInt(estSingle.coinAmountB.toString());
   }
 
   const MIN_SQRT_PRICE = 4295048017n;
@@ -630,7 +798,7 @@ export function computeCetusFlashSwapAndAddPlan({
       ? Math.sqrt(Math.max(0.5, 1 - swapSlippagePct / 100))
       : Math.sqrt(1 + swapSlippagePct / 100);
     const rawLimit = BigInt(
-      new BigNumber(postSqrtFloat)
+      postSqrtFloatBN
         .multipliedBy(sqrtFactor)
         .multipliedBy(q64)
         .integerValue(a2b ? BigNumber.ROUND_FLOOR : BigNumber.ROUND_CEIL)
@@ -639,7 +807,11 @@ export function computeCetusFlashSwapAndAddPlan({
     sqrtPriceLimit = rawLimit < MIN_SQRT_PRICE
       ? MIN_SQRT_PRICE
       : (rawLimit > MAX_SQRT_PRICE ? MAX_SQRT_PRICE : rawLimit);
-    minSwapOutRaw = BigInt(Math.max(0, Math.floor(estSwapOut * Math.max(0.5, 1 - swapSlippagePct / 100))));
+    minSwapOutRaw = BigInt(
+      BigNumber.max(0, estSwapOutBN.multipliedBy(Math.max(0.5, 1 - swapSlippagePct / 100)))
+        .integerValue(BigNumber.ROUND_FLOOR)
+        .toFixed(0)
+    );
   }
 
   return {
@@ -649,31 +821,37 @@ export function computeCetusFlashSwapAndAddPlan({
     swapAmountRaw,
     sqrtPriceLimit: sqrtPriceLimit.toString(),
     minSwapOutRaw,
-    estimatedSwapOutRaw: BigInt(Math.max(0, Math.floor(estSwapOut))),
+    estimatedSwapOutRaw: BigInt(BigNumber.max(0, estSwapOutBN).integerValue(BigNumber.ROUND_FLOOR).toFixed(0)),
     isFixA,
     redeployFixAmount,
-    estimatedPostSwapA: BigInt(Math.floor(estA)),
-    estimatedPostSwapB: BigInt(Math.floor(estB)),
+    estimatedDeltaLiquidity,
+    expectedDeployA,
+    expectedDeployB,
+    estimatedPostSwapA: BigInt(BigNumber.max(0, estABN).integerValue(BigNumber.ROUND_FLOOR).toFixed(0)),
+    estimatedPostSwapB: BigInt(BigNumber.max(0, estBBN).integerValue(BigNumber.ROUND_FLOOR).toFixed(0)),
+    postSqrtPriceX64: postSqrtX64BN.toString(),
     rawPriceBPerA
   };
 }
 
 /**
  * Computes conservative Q64.64 sqrtPriceLimit and minOutRaw for a single-direction swap
- * (used for 1-click USDC Zap-Out withdrawals).
+ * (used for 1-click USDC Zap-Out withdrawals), adjusting pool liquidity if the same PTB
+ * removes liquidity immediately beforehand.
  */
 export function computeSingleSwapSlippageBounds({
   swapAmountRaw,
   a2b,
   poolSqrtPriceX64,
   poolLiquidity = null,
+  subtractPoolLiquidity = 0n,
   feeRateBps = 500,
   slippagePct = 2.0
 }) {
-  const amt = Number(swapAmountRaw || 0n);
+  const rawAmt = BigInt(swapAmountRaw || 0n);
   const MIN_SQRT_PRICE = 4295048017n;
   const MAX_SQRT_PRICE = 79226673515401279992447579054n;
-  if (!Number.isFinite(amt) || amt <= 0) {
+  if (rawAmt <= 0n) {
     return {
       sqrtPriceLimit: (a2b ? MIN_SQRT_PRICE : MAX_SQRT_PRICE).toString(),
       minSwapOutRaw: 0n,
@@ -682,24 +860,29 @@ export function computeSingleSwapSlippageBounds({
   }
 
   const q64 = new BigNumber(2).pow(64);
-  const s0 = new BigNumber(String(poolSqrtPriceX64)).dividedBy(q64).toNumber();
-  const feeDecimal = Number(feeRateBps || 500) / 1_000_000;
-  const netIn = amt * (1 - feeDecimal);
-  const L = poolLiquidity ? Number(poolLiquidity) : 0;
+  const s0BN = new BigNumber(String(poolSqrtPriceX64)).dividedBy(q64);
+  const feeDecimal = Math.min(0.1, Math.max(0, Number(feeRateBps || 500) / 1_000_000));
+  const netInBN = new BigNumber(rawAmt.toString()).multipliedBy(1 - feeDecimal);
+  const rawPoolL = poolLiquidity ? BigInt(poolLiquidity) : 0n;
+  const subL = BigInt(subtractPoolLiquidity || 0n);
+  const effLBig = rawPoolL > subL ? rawPoolL - subL : 0n;
+  const LBN = new BigNumber(effLBig.toString());
 
-  let postSqrt = s0;
-  let estOut = 0;
-  if (L > 0) {
+  let postSqrtBN = s0BN;
+  let estOutBN = new BigNumber(0);
+  if (LBN.gt(0)) {
     if (a2b) {
-      postSqrt = (L * s0) / (L + netIn * s0);
-      estOut = Math.max(0, L * (s0 - postSqrt));
+      postSqrtBN = LBN.multipliedBy(s0BN).dividedBy(LBN.plus(netInBN.multipliedBy(s0BN)));
+      estOutBN = BigNumber.max(0, LBN.multipliedBy(s0BN.minus(postSqrtBN)));
     } else {
-      postSqrt = s0 + netIn / L;
-      estOut = Math.max(0, L * (1 / s0 - 1 / postSqrt));
+      postSqrtBN = s0BN.plus(netInBN.dividedBy(LBN));
+      estOutBN = BigNumber.max(0, LBN.multipliedBy(
+        new BigNumber(1).dividedBy(s0BN).minus(new BigNumber(1).dividedBy(postSqrtBN))
+      ));
     }
   } else {
-    const rawPrice = s0 * s0;
-    estOut = a2b ? netIn * rawPrice : netIn / rawPrice;
+    const rawPriceBN = s0BN.multipliedBy(s0BN);
+    estOutBN = a2b ? netInBN.multipliedBy(rawPriceBN) : netInBN.dividedBy(rawPriceBN);
   }
 
   const boundedPct = Math.max(0.25, Math.min(25, Number(slippagePct) || 2.0));
@@ -707,7 +890,7 @@ export function computeSingleSwapSlippageBounds({
     ? Math.sqrt(Math.max(0.5, 1 - boundedPct / 100))
     : Math.sqrt(1 + boundedPct / 100);
   const rawLimit = BigInt(
-    new BigNumber(postSqrt)
+    postSqrtBN
       .multipliedBy(sqrtFactor)
       .multipliedBy(q64)
       .integerValue(a2b ? BigNumber.ROUND_FLOOR : BigNumber.ROUND_CEIL)
@@ -716,18 +899,23 @@ export function computeSingleSwapSlippageBounds({
   const sqrtPriceLimit = rawLimit < MIN_SQRT_PRICE
     ? MIN_SQRT_PRICE
     : (rawLimit > MAX_SQRT_PRICE ? MAX_SQRT_PRICE : rawLimit);
-  const minSwapOutRaw = BigInt(Math.max(0, Math.floor(estOut * Math.max(0.5, 1 - boundedPct / 100))));
+  const minSwapOutRaw = BigInt(
+    BigNumber.max(0, estOutBN.multipliedBy(Math.max(0.5, 1 - boundedPct / 100)))
+      .integerValue(BigNumber.ROUND_FLOOR)
+      .toFixed(0)
+  );
 
   return {
     sqrtPriceLimit: sqrtPriceLimit.toString(),
     minSwapOutRaw,
-    estimatedSwapOutRaw: BigInt(Math.max(0, Math.floor(estOut)))
+    estimatedSwapOutRaw: BigInt(BigNumber.max(0, estOutBN).integerValue(BigNumber.ROUND_FLOOR).toFixed(0))
   };
 }
 
 /**
- * Computes conservative LP allocation fraction so permissionless active deposits
- * leave enough leftover CoinA and CoinB for Move `absorb_pro_rata_idle`.
+ * Computes exact LP vs idle allocation parameters so permissionless active deposits
+ * reserve enough leftover CoinA and CoinB for Move `absorb_pro_rata_idle`—including
+ * out-of-range positions (`posA == 0 || posB == 0`) and idle-heavy vaults.
  */
 export function computeDepositLpAllocation({
   vaultSnapshot,
@@ -744,21 +932,39 @@ export function computeDepositLpAllocation({
 
   const price = Number(rawPriceBPerA || 0);
   const vaultPosInB = posA * price + posB;
+  const vaultIdleInB = idleA * price + idleB;
   const vaultTvlInB = totalRawA * price + totalRawB;
   const lpShareOfVault = (vaultTvlInB > 0 && vaultPosInB > 0)
     ? Math.min(1, vaultPosInB / vaultTvlInB)
     : 1;
 
+  // Extra CoinA/CoinB required per unit of LP CoinA/CoinB when in-range
+  const extraRatioA = (idleA > 0 && posA > 0) ? (idleA / posA) / safetyFactor : 0;
+  const extraRatioB = (idleB > 0 && posB > 0) ? (idleB / posB) / safetyFactor : 0;
+
+  // Fallback idle ratios denominated per unit of vaultPosInB when a side is out-of-range (pos == 0 && idle > 0)
+  const reserveIdleAToPosInB = (idleA > 0 && posA === 0 && vaultPosInB > 0)
+    ? (idleA / vaultPosInB) / safetyFactor
+    : 0;
+  const reserveIdleBToPosInB = (idleB > 0 && posB === 0 && vaultPosInB > 0)
+    ? (idleB / vaultPosInB) / safetyFactor
+    : 0;
+
   const capA = (idleA > 0 && posA > 0) ? (posA / (posA + idleA)) * safetyFactor : 1;
   const capB = (idleB > 0 && posB > 0) ? (posB / (posB + idleB)) * safetyFactor : 1;
-  const effectiveLpFrac = Math.max(0.05, Math.min(lpShareOfVault, capA, capB, maxCap));
+  const effectiveLpFrac = Math.max(1e-6, Math.min(lpShareOfVault, capA, capB, maxCap));
 
   return {
     vaultPosInB,
+    vaultIdleInB,
     vaultTvlInB,
     lpShareOfVault,
     capA,
     capB,
+    extraRatioA,
+    extraRatioB,
+    reserveIdleAToPosInB,
+    reserveIdleBToPosInB,
     effectiveLpFrac
   };
 }
