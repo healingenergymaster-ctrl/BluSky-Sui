@@ -18,7 +18,7 @@ services:
       - key: EXECUTION_MODE
         value: LIVE
       - key: HEDGING_ENABLED
-        value: "true"
+        value: "false"
       - key: SUI_PRIVATE_KEY
         sync: false
       - key: VAULT_PACKAGE_ID

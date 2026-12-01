@@ -407,7 +407,7 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
       const snap = await sDex.getVaultSnapshot(vCfg.objectId).catch(() => null);
       return { vCfg, snap };
     })),
-    SUI_CONFIG.executionMode === 'LIVE'
+    (SUI_CONFIG.executionMode === 'LIVE' && SUI_CONFIG.hedging.enabled)
       ? hedgingEngine.bluefinService.getRecentTrades(5).catch(() => [])
       : Promise.resolve([])
   ]);
@@ -526,40 +526,36 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
   } else {
     const spotSui = combinedSpotDeltaSui ?? (vaultSnapshot ? vaultSnapshot.totalSui : 0);
     const spotUsd = Math.round(spotSui * simPrice * 10000) / 10000;
-    const [shadowPerp, shadowFunding] = await Promise.all([
-      hedgingEngine.bluefinService.getPerpPosition(simPrice).catch(() => null),
-      hedgingEngine.bluefinService.getFundingRate().catch(() => null)
-    ]);
     hedgingState = {
       enabled: false,
       mode: 'CLMM_ONLY',
-      market: shadowPerp?.market || 'SUI-PERP (Shadow)',
-      source: shadowPerp?.source || 'Bluefin Pro API',
-      accountAddress: shadowPerp?.accountAddress || operatorAddress,
-      accountExists: shadowPerp?.accountExists ?? false,
-      accountNeedsDeposit: shadowPerp?.accountNeedsDeposit ?? true,
-      marginAvailableUsd: shadowPerp?.marginAvailableUsd ?? 0,
-      totalAccountValueUsd: shadowPerp?.totalAccountValueUsd ?? 0,
+      market: 'DISABLED (CLMM-Only)',
+      source: 'Disabled (Bluefin Perps Sunset)',
+      accountAddress: operatorAddress,
+      accountExists: false,
+      accountNeedsDeposit: false,
+      marginAvailableUsd: 0,
+      totalAccountValueUsd: 0,
       spotDeltaSui: spotSui,
       spotDeltaUsd: spotUsd,
-      perpShortSizeSui: shadowPerp?.shortSizeSui ?? 0,
-      perpShortNotionalUsd: shadowPerp?.notionalUsd ?? 0,
-      netDeltaSui: Math.round((spotSui - (shadowPerp?.shortSizeSui ?? 0)) * 10000) / 10000,
-      netDeltaUsd: Math.round((spotUsd - (shadowPerp?.notionalUsd ?? 0)) * 10000) / 10000,
+      perpShortSizeSui: 0,
+      perpShortNotionalUsd: 0,
+      netDeltaSui: Math.round(spotSui * 10000) / 10000,
+      netDeltaUsd: Math.round(spotUsd * 10000) / 10000,
       deltaDriftPct: 0,
       requiresRehedge: false,
       adjustmentAction: 'DISABLED',
       adjustmentResult: null,
-      fundingRate8hPct: shadowFunding?.rate8hPct ?? 0,
-      annualizedFundingApr: shadowFunding?.annualizedApr ?? 0,
-      vaultFundingImpactApr: Math.round(((shadowFunding?.annualizedApr ?? 0) * 0.5) * 10) / 10,
-      spot8hFundingApr: shadowFunding?.spot8hAnnualizedApr ?? shadowFunding?.annualizedApr ?? 0,
-      fundingWindowDays: shadowFunding?.smoothingWindowDays || 90,
-      fundingSource: shadowFunding?.source || 'Bluefin Pro API',
-      liquidationPrice: shadowPerp?.marginHealth?.liquidationPrice || 0,
-      liquidationBufferPct: shadowPerp?.marginHealth?.safetyMarginToLiqPct || 0,
+      fundingRate8hPct: 0,
+      annualizedFundingApr: 0,
+      vaultFundingImpactApr: 0,
+      spot8hFundingApr: 0,
+      fundingWindowDays: 0,
+      fundingSource: 'Disabled (CLMM-Only)',
+      liquidationPrice: 0,
+      liquidationBufferPct: 0,
       vaultBreakdown: activeVaultBreakdown.length > 0 ? activeVaultBreakdown : null,
-      recentFills: recentBluefinFills || [],
+      recentFills: [],
       netApy: parseFloat(vaultSummary.apy.netInvestorApy) || 0
     };
   }

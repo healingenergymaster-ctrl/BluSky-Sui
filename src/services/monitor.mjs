@@ -343,12 +343,14 @@ export class PositionMonitor {
       const yieldRouting = this.evaluateYieldRouting(cetusApr, turbosApr);
 
       let hedgeReport = null;
-      try {
-        hedgeReport = await this.hedgingEngine.evaluateMultiVaultHedge(results, simulatedPrice, {
-          executeOrders: SUI_CONFIG.hedging.enabled
-        });
-      } catch (hedgeErr) {
-        console.warn(`[Daemon Hedging] Shadow/Live Bluefin Pro evaluation skipped: ${hedgeErr.message}`);
+      if (SUI_CONFIG.hedging.enabled) {
+        try {
+          hedgeReport = await this.hedgingEngine.evaluateMultiVaultHedge(results, simulatedPrice, {
+            executeOrders: true
+          });
+        } catch (hedgeErr) {
+          console.warn(`[Daemon Hedging] Live Bluefin Pro evaluation skipped: ${hedgeErr.message}`);
+        }
       }
 
       const anyRebalanced = results.find((r) => r.executionResult?.mode === 'LIVE');
