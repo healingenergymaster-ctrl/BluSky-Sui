@@ -3,6 +3,7 @@ node_modules/
 .env.testnet
 .monitor-status.json
 move/build/
+move_dn/build/
 *.log
 dist/
 .DS_Store

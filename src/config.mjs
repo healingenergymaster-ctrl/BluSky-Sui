@@ -51,6 +51,17 @@ export const SUI_CONFIG = {
     upgradeCap: process.env.VAULT_UPGRADE_CAP || '0x23a6d43eaffc2f1156f749d42e2b5610d8a3cd7de6bc1026706ec32240cff16f'
   },
 
+  // 100% On-Chain Delta-Neutral Vault (blusky_dn_vault: Cetus CLMM + NAVI Protocol)
+  dnVault: {
+    packageId: process.env.DN_VAULT_PACKAGE_ID || '',
+    callPackageId: process.env.DN_VAULT_CALL_PACKAGE_ID || process.env.DN_VAULT_PACKAGE_ID || '',
+    cetusVaultId: process.env.DN_CETUS_VAULT_OBJECT_ID || '',
+    cetusAdminCap: process.env.DN_CETUS_VAULT_ADMIN_CAP || '',
+    cetusOperatorCap: process.env.DN_CETUS_VAULT_OPERATOR_CAP || '',
+    cetusPoolId: process.env.DN_CETUS_POOL_ID || '0x51e883ba7c0b566a26cbc8a94cd33eb0abd418a77cc1e60ad22fd9b1f29cd2ab',
+    upgradeCap: process.env.DN_VAULT_UPGRADE_CAP || ''
+  },
+
   defaultVaultKey: process.env.DEFAULT_VAULT_KEY || (process.env.CETUS005_VAULT_OBJECT_ID ? 'cetus005' : (process.env.TURBOS005_VAULT_OBJECT_ID ? 'turbos005' : 'cetus005')),
 
   // Known Core Objects & Coins (Testnet vs Mainnet)

@@ -1,0 +1,12 @@
+[package]
+name = "blusky_dn_vault"
+edition = "2024"
+
+[dependencies]
+SuiSystem = { git = "https://github.com/MystenLabs/sui.git", subdir = "crates/sui-framework/packages/sui-system", rev = "05ad86a3e86c522deea116f80dc2bf2309a53363" }
+cetusclmm = { local = "vendor/cetus_clmm" }
+oracle = { local = "vendor/navi_oracle" }
+lending_core = { local = "vendor/navi_lending" }
+
+[addresses]
+blusky_dn_vault = "0x0"

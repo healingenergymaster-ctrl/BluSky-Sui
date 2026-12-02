@@ -21,6 +21,8 @@ import { TurbosService, fetchLiveSuiPrice } from './services/turbos.mjs';
 import { defaultCetusService } from './services/cetus.mjs';
 import { CetusRebalancePtbBuilder } from './ptb/cetusRebalanceBuilder.mjs';
 import { TurbosRebalancePtbBuilder } from './ptb/rebalanceBuilder.mjs';
+import { DnVaultPtbBuilder, getDnVaultConfig } from './ptb/dnVaultBuilder.mjs';
+import { defaultNaviService } from './services/navi.mjs';
 import { WalletManager } from './services/wallet.mjs';
 import { HedgingEngine } from './hedging/hedgingEngine.mjs';
 import { computeTargetTickRange, evaluateEconomicViability } from './strategy/rebalanceMath.mjs';
@@ -42,6 +44,7 @@ const operatorWallet = new WalletManager();
 const operatorAddress = operatorWallet.isConfigured() ? operatorWallet.getAddress() : null;
 const ptbBuilder = new CetusRebalancePtbBuilder(defaultCetusService);
 const turbosPtbBuilder = new TurbosRebalancePtbBuilder(turbosService);
+const dnVaultBuilder = new DnVaultPtbBuilder({ cetusService: defaultCetusService, naviService: defaultNaviService });
 const pendingPreparedTxs = new Map();
 const PREPARED_TX_TTL_MS = 5 * 60 * 1000;
 const statusCache = new Map();
@@ -660,6 +663,141 @@ const server = http.createServer(async (req, res) => {
     const data = await getLiveState(address, vaultKey, fresh);
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(data));
+    return;
+  }
+
+  // --- 100% On-Chain Delta-Neutral Vault (Cetus CLMM + NAVI Protocol) API ---
+  if (pathname === '/api/dn/status' && req.method === 'GET') {
+    try {
+      const cfg = getDnVaultConfig();
+      const address = reqUrl.searchParams.get('address');
+      const vaultId = reqUrl.searchParams.get('vaultId') || cfg.vaultObjectId;
+      const naviRates = await defaultNaviService.fetchLivePoolRates();
+      if (!vaultId || !cfg.packageId) {
+        sendJson(res, 200, {
+          success: true,
+          deployed: false,
+          mode: 'DELTA_NEUTRAL_NAVI',
+          message: 'blusky_dn_vault is ready for Mainnet deployment (DN_CETUS_VAULT_OBJECT_ID not set yet)',
+          naviRates,
+          cetusPoolId: cfg.cetusPoolId
+        });
+        return;
+      }
+      const snapshot = await dnVaultBuilder.getVaultSnapshot(vaultId);
+      let userPosition = null;
+      if (address && snapshot) {
+        const shares = await dnVaultBuilder.listUserShares(address, vaultId);
+        const totalUserShares = shares.reduce((acc, s) => acc + BigInt(s.shares), 0n);
+        const totalShares = BigInt(snapshot.totalShares || '0');
+        const equityUsd = totalShares > 0n ? (Number(totalUserShares) / Number(totalShares)) * snapshot.navUsd : 0;
+        userPosition = {
+          address,
+          shares: totalUserShares.toString(),
+          shareObjects: shares,
+          equityUsd: Math.round(equityUsd * 10000) / 10000
+        };
+      }
+      sendJson(res, 200, { success: true, deployed: true, snapshot, userPosition, naviRates });
+    } catch (err) {
+      sendJson(res, 500, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  if (pathname === '/api/dn/deposit/prepare' && req.method === 'POST') {
+    try {
+      const payload = await readJsonBody(req);
+      const userAddress = payload.userAddress || payload.address;
+      const amountUsdc = parseFloat(payload.amountUsdc || payload.amount || 0);
+      const vaultId = payload.vaultId || getDnVaultConfig().vaultObjectId;
+      if (!userAddress) throw new Error('Missing userAddress');
+      const ptbResult = await dnVaultBuilder.buildDepositUsdcTx({
+        userAddress,
+        vaultId,
+        amountUsdc,
+        slippagePct: payload.slippagePct ?? 1.0,
+        includePythVaa: Boolean(payload.includePythVaa)
+      });
+      const response = await prepareLivePtbResponse({
+        ptbResult,
+        action: 'dn_deposit',
+        userAddress,
+        gasPriorityMultiplier: payload.gasPriorityMultiplier
+      });
+      console.log(`🔧 [DN Cetus+NAVI Deposit Prepare] user=${userAddress.slice(0, 8)}... amountUsdc=${amountUsdc}`);
+      sendJson(res, 200, response);
+    } catch (err) {
+      console.error('❌ [DN Deposit Prepare Error]', err.message);
+      sendJson(res, 400, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  if (pathname === '/api/dn/deposit/execute' && req.method === 'POST') {
+    try {
+      const payload = await readJsonBody(req);
+      const userAddress = payload.userAddress || payload.address;
+      const result = await executeSignedLivePtb({
+        bytesBase64: payload.bytes || payload.bytesBase64,
+        signature: payload.signature,
+        userAddress,
+        expectedAction: 'dn_deposit'
+      });
+      console.log(`✅ [DN Live Deposit] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
+      sendJson(res, 200, { success: true, result });
+    } catch (err) {
+      console.error('❌ [DN Deposit Execute Error]', err.message);
+      sendJson(res, 400, { success: false, error: err.message, code: err.code || null, digest: err.digest || null });
+    }
+    return;
+  }
+
+  if (pathname === '/api/dn/withdraw/prepare' && req.method === 'POST') {
+    try {
+      const payload = await readJsonBody(req);
+      const userAddress = payload.userAddress || payload.address;
+      const vaultId = payload.vaultId || getDnVaultConfig().vaultObjectId;
+      if (!userAddress) throw new Error('Missing userAddress');
+      const ptbResult = await dnVaultBuilder.buildWithdrawUsdcTx({
+        userAddress,
+        vaultId,
+        sharePct: payload.sharePct ?? 100,
+        sharesToBurn: payload.shares ?? payload.sharesToBurn ?? null,
+        slippagePct: payload.slippagePct ?? 1.0,
+        includePythVaa: Boolean(payload.includePythVaa)
+      });
+      const response = await prepareLivePtbResponse({
+        ptbResult,
+        action: 'dn_withdraw',
+        userAddress,
+        gasPriorityMultiplier: payload.gasPriorityMultiplier
+      });
+      console.log(`🔧 [DN Cetus+NAVI Withdraw Prepare] user=${userAddress.slice(0, 8)}... estUsdc=${response.summary.estUsdcOut}`);
+      sendJson(res, 200, response);
+    } catch (err) {
+      console.error('❌ [DN Withdraw Prepare Error]', err.message);
+      sendJson(res, 400, { success: false, error: err.message });
+    }
+    return;
+  }
+
+  if (pathname === '/api/dn/withdraw/execute' && req.method === 'POST') {
+    try {
+      const payload = await readJsonBody(req);
+      const userAddress = payload.userAddress || payload.address;
+      const result = await executeSignedLivePtb({
+        bytesBase64: payload.bytes || payload.bytesBase64,
+        signature: payload.signature,
+        userAddress,
+        expectedAction: 'dn_withdraw'
+      });
+      console.log(`✅ [DN Live Withdraw] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
+      sendJson(res, 200, { success: true, result });
+    } catch (err) {
+      console.error('❌ [DN Withdraw Execute Error]', err.message);
+      sendJson(res, 400, { success: false, error: err.message, code: err.code || null, digest: err.digest || null });
+    }
     return;
   }
 

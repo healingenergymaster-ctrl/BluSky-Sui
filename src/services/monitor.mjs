@@ -10,6 +10,7 @@ import { TurbosService } from './turbos.mjs';
 import { WalletManager } from './wallet.mjs';
 import { CetusRebalancePtbBuilder } from '../ptb/cetusRebalanceBuilder.mjs';
 import { RebalancePtbBuilder } from '../ptb/rebalanceBuilder.mjs';
+import { DnVaultPtbBuilder, getDnVaultConfig } from '../ptb/dnVaultBuilder.mjs';
 import { HedgingEngine } from '../hedging/hedgingEngine.mjs';
 import {
   computeTargetTickRange,
@@ -25,9 +26,11 @@ export class PositionMonitor {
     this.turbosService = options.turbosService || new TurbosService();
     this.wallet = options.wallet || new WalletManager();
 
-    // PTB Builders for both protocols
+    // PTB Builders for both protocols + On-Chain Delta-Neutral Vault
     this.cetusPtbBuilder = new CetusRebalancePtbBuilder(this.cetusService);
     this.turbosPtbBuilder = new RebalancePtbBuilder(this.turbosService);
+    this.dnVaultBuilder = new DnVaultPtbBuilder({ cetusService: this.cetusService });
+    this.dnVaultStatus = null;
 
     // Delta-neutral hedging engine (uses operator wallet for live Bluefin Pro auth)
     this.hedgingEngine = options.hedgingEngine || new HedgingEngine({
@@ -96,6 +99,7 @@ export class PositionMonitor {
           vaultBreakdown: record.hedgeReport.vaultBreakdown
         } : null,
         vaults: this.vaultStatuses,
+        dnVault: this.dnVaultStatus,
         recentEvents: this.liveEvents.slice(0, 10)
       };
       const tmpPath = `${this.statusFilePath}.tmp`;
@@ -604,6 +608,9 @@ export class PositionMonitor {
       }
     }
 
+    // Optional On-Chain Delta-Neutral Vault (blusky_dn_vault: Cetus + NAVI) Keeper Cycle
+    await this.evaluateDnVaultCycle(isLiveMode, ownerAddress);
+
     this.history.push(record);
     if (this.history.length > 50) this.history.shift();
     this._persistStatus(record, primaryAnalysis, liveVaultSnapshot);
@@ -612,7 +619,99 @@ export class PositionMonitor {
       this.onEvent(record, primaryAnalysis, hedgeReport);
     }
 
-    return { record, primaryAnalysis, cetusAnalysis, turbosAnalysis, hedgeReport };
+    return { record, primaryAnalysis, cetusAnalysis, turbosAnalysis, hedgeReport, dnVault: this.dnVaultStatus };
+  }
+
+  /**
+   * Monitors and maintains the 100% On-Chain Delta-Neutral Cetus + NAVI Vault (`dn_cetus`).
+   * Priority order:
+   *   1. Critical HF (< 1.25): permissionless `emergency_deleverage(5000)`
+   *   2. Range drift triggered: atomic `rebalance_range`
+   *   3. Delta drift >= tolerance: atomic `rehedge_delta`
+   */
+  async evaluateDnVaultCycle(isLiveMode, ownerAddress) {
+    const dnCfg = getDnVaultConfig();
+    if (!dnCfg.vaultObjectId || !dnCfg.packageId) {
+      this.dnVaultStatus = null;
+      return null;
+    }
+    try {
+      const snap = await this.dnVaultBuilder.getVaultSnapshot(dnCfg.vaultObjectId);
+      if (!snap) return null;
+
+      let actionTaken = 'HOLD';
+      let lastDigest = null;
+
+      const executeTx = async (tx, label) => {
+        tx.setGasBudget(150_000_000);
+        const grpcClient = this.cetusService.getGrpcClient();
+        const txBytes = await tx.build({ client: grpcClient });
+        if (!isLiveMode || !this.wallet.isConfigured()) {
+          const sim = await grpcClient.simulateTransaction({ transaction: txBytes, include: { effects: true } });
+          const simRes = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
+          console.log(`🧪 [DN Keeper DRY-RUN ${label}] success=${Boolean(simRes?.status?.success)}`);
+          return { mode: 'DRY_RUN', success: Boolean(simRes?.status?.success), digest: null };
+        }
+        const sig = await this.wallet.getKeypair().signTransaction(txBytes);
+        const execRes = await grpcClient.executeTransaction({
+          transaction: txBytes,
+          signatures: [sig.signature],
+          include: { effects: true }
+        });
+        const txRec = execRes.$kind === 'Transaction' ? execRes.Transaction : execRes.FailedTransaction;
+        if (txRec?.digest) await grpcClient.waitForTransaction({ digest: txRec.digest });
+        if (!txRec?.status?.success) {
+          throw new Error(`${label} failed: ${JSON.stringify(txRec?.status?.error)}`);
+        }
+        console.log(`✅ [DN Keeper LIVE ${label}] digest=${txRec.digest}`);
+        return { mode: 'LIVE', success: true, digest: txRec.digest };
+      };
+
+      if (snap.actions.shouldEmergencyDeleverage) {
+        const tx = await this.dnVaultBuilder.buildEmergencyDeleverageTx({
+          callerAddress: ownerAddress,
+          vaultId: dnCfg.vaultObjectId,
+          cetusPoolId: snap.cetusPoolId,
+          deleverageBps: 5000
+        });
+        const res = await executeTx(tx, 'EMERGENCY_DELEVERAGE');
+        actionTaken = `EMERGENCY_DELEVERAGE_${res.mode}`;
+        lastDigest = res.digest;
+      } else if (!snap.paused && snap.hasPosition && dnCfg.operatorCapId) {
+        if (snap.actions.shouldRebalance) {
+          const { tx } = await this.dnVaultBuilder.buildRebalanceRangeTx({
+            operatorAddress: ownerAddress,
+            vaultId: dnCfg.vaultObjectId,
+            operatorCapId: dnCfg.operatorCapId,
+            cetusPoolId: snap.cetusPoolId
+          });
+          const res = await executeTx(tx, 'REBALANCE_RANGE');
+          actionTaken = `REBALANCE_${res.mode}`;
+          lastDigest = res.digest;
+        } else if (snap.actions.shouldRehedge) {
+          const tx = await this.dnVaultBuilder.buildRehedgeDeltaTx({
+            operatorAddress: ownerAddress,
+            vaultId: dnCfg.vaultObjectId,
+            operatorCapId: dnCfg.operatorCapId,
+            cetusPoolId: snap.cetusPoolId
+          });
+          const res = await executeTx(tx, 'REHEDGE_DELTA');
+          actionTaken = `REHEDGE_${res.mode}`;
+          lastDigest = res.digest;
+        }
+      }
+
+      this.dnVaultStatus = {
+        ...snap,
+        actionTaken,
+        lastDigest,
+        checkedAt: new Date().toISOString()
+      };
+      return this.dnVaultStatus;
+    } catch (err) {
+      console.warn(`⚠️ [DN Vault Keeper] ${err.message}`);
+      return null;
+    }
   }
 
   /**
