@@ -165,6 +165,31 @@ export function getVaultCatalog(config = SUI_CONFIG) {
   };
 }
 
+export function getDnVaultCatalogEntry(config = SUI_CONFIG) {
+  const pkgId = process.env.DN_VAULT_PACKAGE_ID || config.dnVault?.packageId || '';
+  const callPkgId = process.env.DN_VAULT_CALL_PACKAGE_ID || config.dnVault?.callPackageId || pkgId;
+  const objectId = process.env.DN_CETUS_VAULT_OBJECT_ID || config.dnVault?.cetusVaultId || '';
+  const poolId = process.env.DN_CETUS_POOL_ID || config.dnVault?.cetusPoolId || config.pools.cetus_sui_usdc_tight;
+  if (!pkgId || !objectId) return null;
+  return {
+    key: 'dn_cetus005',
+    label: 'Delta-Neutral (NAVI + Cetus 0.05%)',
+    shortLabel: 'Delta-Neutral',
+    dex: 'cetus',
+    dexName: 'NAVI + Cetus',
+    feeTier: '0.05%',
+    feeRateBps: 500,
+    tickSpacing: 10,
+    isCoinASui: false,
+    isDeltaNeutral: true,
+    poolId,
+    packageId: pkgId,
+    callPackageId: callPkgId,
+    objectId,
+    operatorCap: process.env.DN_CETUS_VAULT_OPERATOR_CAP || config.dnVault?.cetusOperatorCap || ''
+  };
+}
+
 export function resolveVaultConfig(vaultKeyOrId = null, config = SUI_CONFIG) {
   const catalog = getVaultCatalog(config);
   if (vaultKeyOrId && catalog[vaultKeyOrId]) {

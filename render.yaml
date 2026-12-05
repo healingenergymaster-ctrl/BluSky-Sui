@@ -11,8 +11,6 @@ services:
     envVars:
       - key: NODE_VERSION
         value: 24.14.0
-      - key: BLUEFIN_SDK_HTTP_VERSION
-        value: "1"
       - key: SUI_NETWORK
         value: mainnet
       - key: EXECUTION_MODE

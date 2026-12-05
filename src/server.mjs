@@ -14,7 +14,7 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { fromBase64, toBase64 } from '@mysten/sui/utils';
-import { SUI_CONFIG, getVaultCatalog, resolveVaultConfig } from './config.mjs';
+import { SUI_CONFIG, getVaultCatalog, getDnVaultCatalogEntry, resolveVaultConfig } from './config.mjs';
 import { VaultApiService } from './dashboard/vaultApi.mjs';
 import { listAllOwnedVaultShares } from './services/vaultContract.mjs';
 import { TurbosService, fetchLiveSuiPrice } from './services/turbos.mjs';
@@ -136,6 +136,312 @@ async function getLiveDnStatus(address = null, requestedVaultId = null, forceFre
   }
 
   return startRefresh();
+}
+
+function computeDnVaultApyBreakdown(dnSnap, cetusMetrics = null) {
+  const lpWeight = Math.max(0, Math.min(1, Number(dnSnap?.naviRates?.lpWeight ?? 0.63)));
+  const poolFeeApr = Number(cetusMetrics?.feeApr ?? 0);
+  const poolRewardApr = Number(cetusMetrics?.rewardApr ?? 0);
+  const lpFeeApr = Math.round(poolFeeApr * lpWeight * 10) / 10;
+  const lpRewardApr = Math.round(poolRewardApr * lpWeight * 10) / 10;
+  const naviCarryApr = Math.round(Number(dnSnap?.naviRates?.netCarryApyPct ?? 0) * 10) / 10;
+  const perfFeePct = Number(dnSnap?.performanceFeeBps ?? 1000) / 100;
+  const lpGrossApr = Math.round((lpFeeApr + lpRewardApr) * 10) / 10;
+  const perfFeeDeduction = Math.round(lpGrossApr * (perfFeePct / 100) * 10) / 10;
+  const grossApr = Math.round((lpGrossApr + naviCarryApr) * 10) / 10;
+  const netInvestorApy = Math.round((lpGrossApr - perfFeeDeduction + naviCarryApr) * 10) / 10;
+  return {
+    lpWeight,
+    lpWeightPct: Math.round(lpWeight * 1000) / 10,
+    lpFeeApr,
+    lpRewardApr,
+    naviCarryApr,
+    perfFeePct,
+    perfFeeDeduction,
+    grossApr,
+    netInvestorApy
+  };
+}
+
+function buildDnAvailableVaultEntry(dnEntry, dnData, cetusMetrics = null) {
+  if (!dnEntry) return null;
+  const snap = dnData?.snapshot || null;
+  const apy = computeDnVaultApyBreakdown(snap, cetusMetrics);
+  return {
+    key: dnEntry.key,
+    label: dnEntry.label,
+    shortLabel: dnEntry.shortLabel,
+    dex: 'cetus',
+    dexName: 'NAVI + Cetus',
+    feeTier: dnEntry.feeTier,
+    objectId: dnEntry.objectId,
+    poolId: dnEntry.poolId,
+    deployed: Boolean(dnData?.deployed && snap),
+    isDeltaNeutral: true,
+    grossApr: apy.grossApr,
+    netApy: apy.netInvestorApy,
+    tvlUsd: snap ? snap.navUsd : 0
+  };
+}
+
+async function buildDnVaultDashboardState(userAddress = null, bypassCache = false) {
+  const dnEntry = getDnVaultCatalogEntry();
+  if (!dnEntry) throw new Error('On-chain Delta-Neutral vault is not configured');
+
+  const [dnData, cetusAnalysis, turbosApr] = await Promise.all([
+    getLiveDnStatus(userAddress, dnEntry.objectId, bypassCache),
+    defaultCetusService.analyzePosition(
+      dnEntry.poolId,
+      74260,
+      76270,
+      '0x_dn_cetus_active_position',
+      null,
+      { skipFees: true }
+    ).catch(() => null),
+    turbosService.getDynamicApr(SUI_CONFIG.strategy.targetBandWidthPct || 10, true, {
+      poolId: SUI_CONFIG.pools.turbos_sui_usdc
+    }).catch(() => ({ grossApr: 0, feeApr: 0, rewardApr: 0 }))
+  ]);
+
+  const snap = dnData?.snapshot;
+  if (!snap) throw new Error('Unable to read live DnCetusVault snapshot');
+
+  const livePrice = snap.currentPrice || cetusAnalysis?.pool?.currentPrice || await fetchLiveSuiPrice();
+  const simPrice = resolveScenarioPrice(livePrice, currentScenario);
+  const posLowerTick = snap.lowerTick;
+  const posUpperTick = snap.upperTick;
+
+  // Re-evaluate Cetus active-tick APR on the DN vault's exact active tick band
+  const dnCetusAnalysis = await defaultCetusService.analyzePosition(
+    snap.cetusPoolId || dnEntry.poolId,
+    posLowerTick,
+    posUpperTick,
+    snap.positionId || '0x_dn_cetus_active_position',
+    simPrice,
+    { pool: snap.pool || cetusAnalysis?.pool || null, skipFees: true }
+  ).catch(() => cetusAnalysis);
+
+  const cetusMetrics = dnCetusAnalysis?.metrics || cetusAnalysis?.metrics || {};
+  const apy = computeDnVaultApyBreakdown(snap, cetusMetrics);
+  const catalog = getVaultCatalog();
+  const cetus005Gross = cetusMetrics.grossApr ?? 0;
+  const cetus005Net = Math.round(cetus005Gross * 0.9 * 10) / 10;
+  const turbos005Gross = turbosApr?.grossApr ?? 0;
+  const turbos005Net = Math.round(turbos005Gross * 0.9 * 10) / 10;
+
+  const availableVaults = [
+    buildDnAvailableVaultEntry(dnEntry, dnData, cetusMetrics),
+    {
+      key: 'cetus005',
+      label: catalog.cetus005.label,
+      shortLabel: catalog.cetus005.shortLabel,
+      dex: 'cetus',
+      dexName: catalog.cetus005.dexName,
+      feeTier: catalog.cetus005.feeTier,
+      objectId: catalog.cetus005.objectId,
+      poolId: catalog.cetus005.poolId,
+      deployed: Boolean(catalog.cetus005.objectId),
+      grossApr: cetus005Gross,
+      netApy: cetus005Net
+    },
+    {
+      key: 'turbos005',
+      label: catalog.turbos005.label,
+      shortLabel: catalog.turbos005.shortLabel,
+      dex: 'turbos',
+      dexName: catalog.turbos005.dexName,
+      feeTier: catalog.turbos005.feeTier,
+      objectId: catalog.turbos005.objectId,
+      poolId: catalog.turbos005.poolId,
+      deployed: Boolean(catalog.turbos005.objectId),
+      grossApr: turbos005Gross,
+      netApy: turbos005Net
+    }
+  ].filter(Boolean);
+
+  const totalSharesNum = Number(snap.totalShares || '0');
+  const rawTvlUsd = Number(snap.navUsd || 0);
+  const dailyGrossYieldUsd = (rawTvlUsd * (apy.grossApr / 100)) / 365;
+  const dailyNetYieldUsd = (rawTvlUsd * (apy.netInvestorApy / 100)) / 365;
+  const annualProtocolRevenueUsd = (rawTvlUsd * ((apy.lpFeeApr + apy.lpRewardApr) / 100)) * (apy.perfFeePct / 100);
+  const dailyProtocolRevenueUsd = annualProtocolRevenueUsd / 365;
+
+  const uPos = dnData.userPosition;
+  let userPosition = null;
+  if (userAddress) {
+    const userSharesNum = uPos ? Number(uPos.shares || '0') : 0;
+    const equityUsd = uPos ? Number(uPos.equityUsd || 0) : 0;
+    const hasPos = userSharesNum > 0;
+    const parDepositUsd = userSharesNum / 1e6;
+    const pnlUsd = hasPos ? Math.round((equityUsd - parDepositUsd) * 10000) / 10000 : 0;
+    userPosition = {
+      address: userAddress,
+      hasPosition: hasPos,
+      shares: userSharesNum,
+      shareObjects: uPos?.shareObjects || [],
+      shareOfPoolPct: totalSharesNum > 0 ? Math.round((userSharesNum / totalSharesNum) * 10000) / 100 : 0,
+      currentValuationUsd: Math.round(equityUsd * 10000) / 10000,
+      initialDepositUsd: Math.round(parDepositUsd * 10000) / 10000,
+      accruedYieldUsd: pnlUsd,
+      accruedYieldExactUsd: pnlUsd,
+      unclaimedFeeShareUsd: 0
+    };
+  }
+
+  const monitorStatus = readMonitorStatus();
+  const dnRecentEvents = [
+    ...vaultApi.historicalEvents.filter((e) => e.vaultKey === 'dn_cetus005').slice(0, 5),
+    {
+      id: `dn_vault_live_${snap.positionId || snap.vaultId}`,
+      type: 'VAULT_LIVE',
+      vaultKey: 'dn_cetus005',
+      vaultId: snap.vaultId,
+      positionNftId: snap.positionId,
+      lowerTick: snap.lowerTick,
+      upperTick: snap.upperTick,
+      totalUsdc: snap.legs.naviUsdcCollateral + snap.legs.lpUsdc,
+      totalSui: snap.legs.lpSui,
+      tvlUsd: snap.navUsd,
+      timestamp: dnData.timestamp || new Date().toISOString()
+    }
+  ];
+
+  const accruedFeesUsd = Math.round(((snap.legs.accruedFeeUsdc || 0) + (snap.legs.accruedFeeSui || 0) * livePrice) * 10000) / 10000;
+  const rangeMetrics = snap.rangeMetrics || dnCetusAnalysis?.rangeMetrics || {};
+  const targetLower = Math.round(simPrice * (1 - (SUI_CONFIG.strategy.targetBandWidthPct || 10) / 100) * 10000) / 10000;
+  const targetUpper = Math.round(simPrice * (1 + (SUI_CONFIG.strategy.targetBandWidthPct || 10) / 100) * 10000) / 10000;
+
+  return {
+    scenario: currentScenario,
+    executionMode: SUI_CONFIG.executionMode,
+    hedgingEnabled: true,
+    operatorAddress,
+    liveMarketPrice: livePrice,
+    currentPrice: simPrice,
+    monitor: monitorStatus,
+    clmm: {
+      dex: 'NAVI + Cetus Protocol',
+      vaultKey: 'dn_cetus005',
+      feeTier: '0.05%',
+      poolId: snap.cetusPoolId,
+      positionNftId: snap.positionId || 'None',
+      lowerTick: snap.lowerTick,
+      upperTick: snap.upperTick,
+      isRebalancing: false,
+      price: simPrice,
+      lowerPrice: rangeMetrics.priceLower || 0,
+      upperPrice: rangeMetrics.priceUpper || 0,
+      progressPct: rangeMetrics.progressPct || 0,
+      nearestBoundaryPct: rangeMetrics.nearestBoundaryDistancePct || 0,
+      inRange: Boolean(rangeMetrics.inRange),
+      isDriftTriggered: Boolean(rangeMetrics.isDriftTriggered),
+      accruedFeesUsd,
+      accruedFeesSui: snap.legs.accruedFeeSui || 0,
+      accruedFeesUsdc: snap.legs.accruedFeeUsdc || 0,
+      isSimulatedFees: false,
+      shouldRebalance: Boolean(snap.actions?.shouldRebalance),
+      rebalanceAction: snap.actions?.shouldRebalance ? 'REBALANCE_PENDING' : 'HOLDING',
+      targetNewBand: snap.actions?.shouldRebalance ? { lower: targetLower, upper: targetUpper } : null,
+      volume24hUsd: cetusMetrics.volume24hUsd || 0,
+      poolLiquidityUsd: cetusMetrics.liquidityUsd || 0,
+      concentrationMultiplier: cetusMetrics.concentrationMultiplier || 1.0
+    },
+    hedging: {
+      enabled: true,
+      mode: 'DELTA_NEUTRAL_NAVI',
+      market: 'NAVI SUI Borrow Hedge',
+      source: 'On-Chain NAVI Protocol',
+      accountAddress: snap.naviAccountOwner,
+      spotDeltaSui: snap.delta.spotSui,
+      spotDeltaUsd: Math.round(snap.delta.spotSui * livePrice * 10000) / 10000,
+      perpShortSizeSui: snap.delta.shortSui,
+      perpShortNotionalUsd: snap.legs.naviDebtUsd,
+      netDeltaSui: snap.delta.netDeltaSui,
+      netDeltaUsd: snap.delta.netDeltaUsd,
+      deltaDriftPct: snap.delta.deltaDriftPct,
+      annualizedFundingApr: apy.naviCarryApr,
+      vaultFundingImpactApr: apy.naviCarryApr,
+      netApy: apy.netInvestorApy
+    },
+    vault: {
+      vaultKey: 'dn_cetus005',
+      isDeltaNeutral: true,
+      dex: 'cetus',
+      dexName: 'NAVI + Cetus',
+      feeTier: '0.05%',
+      poolId: snap.cetusPoolId,
+      availableVaults,
+      isLiveVault: true,
+      vaultId: snap.vaultId,
+      packageId: snap.packageId,
+      callPackageId: dnEntry.callPackageId,
+      vaultName: 'BluSky Delta-Neutral Vault (NAVI + Cetus 0.05%)',
+      underlyingPair: 'Circle USDC (100% Pure USDC In/Out)',
+      strategyType: '100% On-Chain Delta-Neutral (NAVI Borrow Hedge + Cetus 0.05%)',
+      tvlUsd: snap.navUsd,
+      maxTvlUsdc: snap.maxTvlUsdc,
+      sharePriceUsd: snap.navPerShareUsd,
+      sharePriceUnit: 'per 1M raw shares',
+      totalShares: totalSharesNum,
+      balances: {
+        totalUsdc: Math.round((snap.legs.naviUsdcCollateral + snap.legs.lpUsdc) * 10000) / 10000,
+        totalSui: snap.legs.lpSui,
+        naviUsdcCollateral: snap.legs.naviUsdcCollateral,
+        naviSuiDebt: snap.legs.naviSuiDebt,
+        lpUsdc: snap.legs.lpUsdc,
+        lpSui: snap.legs.lpSui,
+        lpValueUsd: snap.legs.lpValueUsd
+      },
+      performanceFeePct: `${apy.perfFeePct}%`,
+      managementFeePct: '0.0%',
+      apy: {
+        grossTradingApr: `${apy.grossApr}%`,
+        feeApr: `${apy.lpFeeApr}%`,
+        rewardApr: `${apy.lpRewardApr}%`,
+        naviCarryApr: `${apy.naviCarryApr >= 0 ? '+' : ''}${apy.naviCarryApr}%`,
+        lpWeightPct: apy.lpWeightPct,
+        bluefinFundingApr: `${apy.naviCarryApr >= 0 ? '+' : ''}${apy.naviCarryApr}% NAVI Carry`,
+        protocolFeeDeduction: `-${apy.perfFeeDeduction.toFixed(1)}%`,
+        rehedgeChurnCost: '0.0%',
+        netInvestorApy: `${apy.netInvestorApy}%`,
+        isDynamic: true,
+        methodology: 'onchain_navi_dn_active_L'
+      },
+      economics: {
+        dailyGrossYieldUsd: Math.round(dailyGrossYieldUsd * 10000) / 10000,
+        dailyNetYieldUsd: Math.round(dailyNetYieldUsd * 10000) / 10000,
+        dailyProtocolFeeEarnedUsd: Math.round(dailyProtocolRevenueUsd * 10000) / 10000,
+        annualProtocolFeeEarnedUsd: Math.round(annualProtocolRevenueUsd * 10000) / 10000,
+        feeTreasuryAddress: SUI_CONFIG.feeTreasuryAddress
+      },
+      dualDexRouting: {
+        primaryDex: 'NAVI + Cetus Protocol',
+        cetusGrossApr: `${cetus005Gross}%`,
+        turbosGrossApr: `${turbos005Gross}%`,
+        spreadPct: `${Math.round((cetus005Gross - turbos005Gross) * 10) / 10}%`
+      },
+      recentEvents: dnRecentEvents
+    },
+    vaultAllocation: {
+      isDeltaNeutral: true,
+      totalUsdc: snap.navUsd,
+      totalSui: 0,
+      usdcPct: 100,
+      suiPct: 0,
+      totalShares: snap.totalShares,
+      maxTvlUsdc: snap.maxTvlUsdc,
+      remainingCapUsd: Math.max(0, Math.round((snap.maxTvlUsdc - snap.navUsd) * 100) / 100),
+      naviUsdcCollateral: snap.legs.naviUsdcCollateral,
+      naviSuiDebt: snap.legs.naviSuiDebt,
+      lpValueUsd: snap.legs.lpValueUsd,
+      healthFactor: snap.health.healthFactor
+    },
+    userPosition,
+    dnSnapshot: snap,
+    network: SUI_CONFIG.network,
+    isTestnet: SUI_CONFIG.isTestnet,
+    timestamp: new Date().toISOString()
+  };
 }
 
 function getVaultRuntime(vaultKeyOrId = null) {
@@ -429,6 +735,35 @@ function resolveScenarioPrice(livePrice, scenario) {
 }
 
 async function getLiveState(userAddress = null, vaultKey = null, bypassCache = false) {
+  const dnEntry = getDnVaultCatalogEntry();
+  const isDnSelected = Boolean(
+    dnEntry
+    && vaultKey
+    && (vaultKey === dnEntry.key || String(vaultKey).toLowerCase() === dnEntry.objectId.toLowerCase())
+  );
+  if (isDnSelected) {
+    const dnCacheKey = `dn_cetus005:${String(userAddress || '').toLowerCase()}:${currentScenario}`;
+    const cachedDn = !bypassCache ? statusCache.get(dnCacheKey) : null;
+    const dnAgeMs = cachedDn ? (Date.now() - cachedDn.ts) : Infinity;
+    if (cachedDn && dnAgeMs < STATUS_FRESH_TTL_MS) return cachedDn.data;
+    const refreshDn = () => {
+      if (statusInflight.has(dnCacheKey)) return statusInflight.get(dnCacheKey);
+      const p = buildDnVaultDashboardState(userAddress, bypassCache);
+      statusInflight.set(dnCacheKey, p);
+      p.then((data) => {
+        statusCache.set(dnCacheKey, { data, ts: Date.now() });
+      }).catch(() => {}).finally(() => {
+        statusInflight.delete(dnCacheKey);
+      });
+      return p;
+    };
+    if (cachedDn && dnAgeMs < STATUS_STALE_TTL_MS) {
+      refreshDn();
+      return cachedDn.data;
+    }
+    return refreshDn();
+  }
+
   const { vaultConfig, dexService } = getVaultRuntime(vaultKey);
   const cacheKey = `${vaultConfig.key}:${String(userAddress || '').toLowerCase()}:${currentScenario}`;
   const cached = !bypassCache ? statusCache.get(cacheKey) : null;
@@ -538,6 +873,18 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
     recentEvents: liveRecentEvents,
     hedgingEnabled: hedgingActive
   });
+
+  // Prepend the live On-Chain NAVI + Cetus Delta-Neutral vault into the top vault selector bar
+  if (dnEntry && Array.isArray(vaultSummary.availableVaults)) {
+    try {
+      const dnDataForBar = await getLiveDnStatus(null, dnEntry.objectId, false);
+      const cetusPoolMetrics = vaultSummary.dexPools?.cetus005 || vaultSummary.dexPools?.cetus || null;
+      const dnBarEntry = buildDnAvailableVaultEntry(dnEntry, dnDataForBar, cetusPoolMetrics);
+      if (dnBarEntry && !vaultSummary.availableVaults.some((v) => v.key === dnBarEntry.key)) {
+        vaultSummary.availableVaults.unshift(dnBarEntry);
+      }
+    } catch {}
+  }
 
   // 3. Hedging Evaluation (combine all live vaults when on Mainnet normal state so account-wide Bluefin short matches combined spot SUI)
   const activeVaultBreakdown = [];
@@ -805,8 +1152,23 @@ const server = http.createServer(async (req, res) => {
         userAddress,
         expectedAction: 'dn_deposit'
       });
+      const depEvt = result.events?.find((e) => e.type?.includes('::dn_cetus::DnDepositEvent'))?.json;
+      const displayAddr = userAddress.length > 10 ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : userAddress;
+      const amtUsd = depEvt?.quote_deposited !== undefined ? Number(depEvt.quote_deposited) / 1e6 : (result.summary?.depositUsdc || 0);
+      const sharesMinted = depEvt?.shares_minted || result.summary?.estSharesOut || 0;
+      vaultApi.historicalEvents.unshift({
+        id: result.digest || `dn_dep_${Date.now()}`,
+        type: 'DEPOSIT',
+        vaultKey: 'dn_cetus005',
+        user: displayAddr,
+        amountUsd: Math.round(amtUsd * 100) / 100,
+        sharesMinted,
+        digest: result.digest,
+        timestamp: new Date().toISOString()
+      });
       console.log(`✅ [DN Live Deposit] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
       dnStatusCache.clear();
+      statusCache.clear();
       sendJson(res, 200, { success: true, result });
     } catch (err) {
       console.error('❌ [DN Deposit Execute Error]', err.message);
@@ -854,8 +1216,23 @@ const server = http.createServer(async (req, res) => {
         userAddress,
         expectedAction: 'dn_withdraw'
       });
+      const wdEvt = result.events?.find((e) => e.type?.includes('::dn_cetus::DnWithdrawEvent'))?.json;
+      const displayAddr = userAddress.length > 10 ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : userAddress;
+      const usdcOut = wdEvt?.quote_returned !== undefined ? Number(wdEvt.quote_returned) / 1e6 : (result.summary?.estUsdcOut || 0);
+      const sharesBurned = wdEvt?.shares_burned || result.summary?.sharesBurned || 0;
+      vaultApi.historicalEvents.unshift({
+        id: result.digest || `dn_wd_${Date.now()}`,
+        type: 'WITHDRAW',
+        vaultKey: 'dn_cetus005',
+        user: displayAddr,
+        amountUsd: Math.round(usdcOut * 100) / 100,
+        sharesBurned,
+        digest: result.digest,
+        timestamp: new Date().toISOString()
+      });
       console.log(`✅ [DN Live Withdraw] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
       dnStatusCache.clear();
+      statusCache.clear();
       sendJson(res, 200, { success: true, result });
     } catch (err) {
       console.error('❌ [DN Withdraw Execute Error]', err.message);
@@ -1212,6 +1589,7 @@ server.listen(PORT, () => {
     const dnCfg = getDnVaultConfig();
     if (dnCfg.vaultObjectId && dnCfg.packageId) {
       getLiveDnStatus(null, dnCfg.vaultObjectId).catch(() => {});
+      getLiveState(operatorAddress, 'dn_cetus005').catch(() => {});
     }
   }, 400);
 });

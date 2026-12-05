@@ -1148,7 +1148,7 @@
               </div>
             </div>
 
-            <div class="form-group" style="margin-bottom: 12px;">
+            <div class="form-group" id="withdrawExitModeGroup" style="margin-bottom: 12px;">
               <label class="form-label" style="margin-bottom: 6px;">
                 <span>Exit Payout Asset</span>
                 <span style="font-size: 11px; color: var(--text-muted);">Single-Tx Atomic Redemption</span>
@@ -1157,6 +1157,9 @@
                 <button type="button" id="btnExitSplit" class="chip-btn" style="border-color: var(--cyan); color: var(--cyan); background: rgba(0, 242, 254, 0.12);" onclick="setWithdrawExitMode(false)">Pro-Rata (USDC + SUI)</button>
                 <button type="button" id="btnExitUsdc" class="chip-btn" onclick="setWithdrawExitMode(true)">100% USDC (Auto-Swap)</button>
               </div>
+            </div>
+            <div id="withdrawExitDnNote" style="display: none; margin-bottom: 12px; padding: 9px 12px; border-radius: 10px; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.28); font-size: 11px; color: #34d399;">
+              🛡️ <strong>Pure Native USDC Exit:</strong> Atomically removes Cetus LP, repays NAVI SUI debt, withdraws NAVI collateral, and returns 100% Native USDC in one tx (works even if paused).
             </div>
 
             <div class="calc-results">
@@ -1450,6 +1453,7 @@
     let lastDnStatus = null;
     let lastDnFetchTs = 0;
     let lastDnFetchAddr = '';
+    let isSelectedVaultDn = false;
 
     async function fetchDnStatus(opts = {}) {
       const addr = (currentWallet?.address || '').toLowerCase();
@@ -1770,11 +1774,11 @@
         const btn = document.createElement('button');
         btn.className = `vault-card${isActive ? ' active' : ''}${isLoading ? ' loading' : ''}`;
         btn.onclick = () => selectVault(v.key);
-        const icon = v.dex === 'turbos' ? '🌀' : '🌊';
+        const icon = v.isDeltaNeutral ? '🛡️' : (v.dex === 'turbos' ? '🌀' : '🌊');
         const apyStr = v.netApy !== null && v.netApy !== undefined ? `${v.netApy}% APY` : 'Live';
         const statusStr = isLoading
           ? '<span style="color:#fbbf24;"><span class="spin-inline">⟳</span> Loading...</span>'
-          : (v.deployed ? (isActive ? '● Selected' : 'Live Vault') : 'Benchmark');
+          : (v.deployed ? (isActive ? '● Selected' : (v.isDeltaNeutral ? 'Live DN' : 'Live Vault')) : 'Benchmark');
         btn.innerHTML = `
           <div>
             <div style="font-size: 13px; font-weight: 700; color: #ffffff;">${icon} ${v.shortLabel}</div>
@@ -1858,8 +1862,18 @@
       currentExecutionMode = data.executionMode || 'DRY_RUN';
       currentNetwork = data.network || 'mainnet';
       isLiveVault = Boolean(data.vault?.isLiveVault);
+      isSelectedVaultDn = Boolean(data.vault?.isDeltaNeutral);
       currentVaultAllocation = data.vaultAllocation || null;
       currentClmmRange = data.clmm ? { lowerTick: data.clmm.lowerTick, upperTick: data.clmm.upperTick } : null;
+      if (document.getElementById('bannerIcon')) {
+        document.getElementById('bannerIcon').textContent = isSelectedVaultDn ? '🛡️' : '🌊';
+      }
+      if (document.getElementById('withdrawExitModeGroup')) {
+        document.getElementById('withdrawExitModeGroup').style.display = isSelectedVaultDn ? 'none' : 'block';
+      }
+      if (document.getElementById('withdrawExitDnNote')) {
+        document.getElementById('withdrawExitDnNote').style.display = isSelectedVaultDn ? 'block' : 'none';
+      }
       
       if (document.getElementById('networkBadge') && data.network) {
         const isTestnet = data.network === 'testnet';
@@ -1878,10 +1892,12 @@
       }
 
       if (document.getElementById('portfolioPanelTitle')) {
-        const protoLabel = data.vault?.dex === 'turbos'
-          ? 'Turbos'
-          : (data.vault?.dex === 'cetus' ? 'Cetus' : (data.vault?.dexName?.split(' ')[0] || 'Vault'));
-        document.getElementById('portfolioPanelTitle').textContent = `💼 My ${protoLabel} Vault Portfolio`;
+        const protoLabel = isSelectedVaultDn
+          ? 'Delta-Neutral'
+          : (data.vault?.dex === 'turbos'
+            ? 'Turbos'
+            : (data.vault?.dex === 'cetus' ? 'Cetus' : (data.vault?.dexName?.split(' ')[0] || 'Vault')));
+        document.getElementById('portfolioPanelTitle').textContent = `${isSelectedVaultDn ? '🛡️' : '💼'} My ${protoLabel} Vault Portfolio`;
       }
       if (document.getElementById('portfolioVaultSubtitle') && data.vault?.vaultName) {
         document.getElementById('portfolioVaultSubtitle').textContent = `${data.vault.vaultName} · Real-time VaultShares & USD valuation`;
@@ -1930,7 +1946,10 @@
       // Top Metrics
       document.getElementById('valTvl').textContent = '$' + data.vault.tvlUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
       if (document.getElementById('valTvlSub')) {
-        if (data.vault.balances) {
+        if (isSelectedVaultDn && data.vault.balances) {
+          const b = data.vault.balances;
+          document.getElementById('valTvlSub').textContent = `NAVI +$${Number(b.naviUsdcCollateral || 0).toFixed(2)} USDC / -${Number(b.naviSuiDebt || 0).toFixed(2)} SUI · LP $${Number(b.lpValueUsd || 0).toFixed(2)} · Cap $${Number(data.vault.maxTvlUsdc || 500)}`;
+        } else if (data.vault.balances) {
           const b = data.vault.balances;
           document.getElementById('valTvlSub').textContent = `${b.totalUsdc.toFixed(4)} USDC + ${b.totalSui.toFixed(4)} SUI`;
         } else {
@@ -1977,17 +1996,26 @@
         document.getElementById('valYieldSub').textContent = `$${ny.toFixed(dec)} to investors · $${pf.toFixed(dec)} protocol fee`;
       }
       if (document.getElementById('valApySub')) {
-        const rewPart = parseFloat(data.vault.apy.rewardApr || 0) > 0
-          ? `${data.vault.apy.feeApr} Fees + ${data.vault.apy.rewardApr} Rewards`
-          : `${data.vault.apy.grossTradingApr} CLMM Fees`;
-        const winDays = data.vault.apy.fundingWindowDays || 90;
         const apySubEl = document.getElementById('valApySub');
-        apySubEl.textContent = data.hedging?.enabled === false
-          ? `${rewPart} · Hedging OFF · -10% Fee`
-          : `${rewPart} · ${data.vault.apy.bluefinFundingApr} Hedge (${winDays}d Avg) - 10% Fee`;
-        apySubEl.title = data.hedging?.enabled === false
-          ? ''
-          : `Bluefin SUI-PERP ${winDays}d avg funding: ${data.vault.apy.perpFundingApr || data.vault.apy.bluefinFundingApr} (50% LP hedge weight -> ${data.vault.apy.bluefinFundingApr}; live 8h: ${data.vault.apy.spot8hFundingApr || '--'})`;
+        if (isSelectedVaultDn) {
+          const lpWt = Number(data.vault.apy.lpWeightPct || 63).toFixed(0);
+          const rewPart = parseFloat(data.vault.apy.rewardApr || 0) > 0
+            ? `${data.vault.apy.feeApr} LP Fees + ${data.vault.apy.rewardApr} Rewards (${lpWt}% wt)`
+            : `${data.vault.apy.feeApr} LP Fees (${lpWt}% wt)`;
+          apySubEl.textContent = `${rewPart} · ${data.vault.apy.naviCarryApr || '+0%'} NAVI Carry · -10% LP Fee`;
+          apySubEl.title = 'Weighted Cetus 0.05% CLMM fees & rewards (after 20% Cetus cut & 10% vault perf fee) + 100% of net NAVI USDC supply minus SUI borrow carry.';
+        } else {
+          const rewPart = parseFloat(data.vault.apy.rewardApr || 0) > 0
+            ? `${data.vault.apy.feeApr} Fees + ${data.vault.apy.rewardApr} Rewards`
+            : `${data.vault.apy.grossTradingApr} CLMM Fees`;
+          const winDays = data.vault.apy.fundingWindowDays || 90;
+          apySubEl.textContent = data.hedging?.enabled === false
+            ? `${rewPart} · Hedging OFF · -10% Fee`
+            : `${rewPart} · ${data.vault.apy.bluefinFundingApr} Hedge (${winDays}d Avg) - 10% Fee`;
+          apySubEl.title = data.hedging?.enabled === false
+            ? ''
+            : `Perp ${winDays}d avg funding: ${data.vault.apy.perpFundingApr || data.vault.apy.bluefinFundingApr}`;
+        }
       }
       if (document.getElementById('clmmPanelTitle') && data.clmm) {
         const icon = data.vault?.dex === 'turbos' ? '🌀' : '🎯';
@@ -2112,7 +2140,10 @@
       // Update Deposit Deployment Split & Label
       const depSplitEl = document.getElementById('previewDeploymentSplit');
       if (depSplitEl) {
-        if (data.vaultAllocation) {
+        if (isSelectedVaultDn) {
+          const tickNote = data.clmm ? ` [${data.clmm.lowerTick}, ${data.clmm.upperTick}]` : '';
+          depSplitEl.textContent = `~67% NAVI USDC Collateral + ~33% Cetus LP${tickNote} (Zero-Swap SUI Borrow)`;
+        } else if (data.vaultAllocation) {
           const uPct = data.vaultAllocation.usdcPct;
           const sPct = data.vaultAllocation.suiPct;
           const tickNote = data.clmm ? ` [${data.clmm.lowerTick}, ${data.clmm.upperTick}]` : '';
@@ -2120,16 +2151,16 @@
             ? `~${uPct}% USDC / ~${sPct}% SUI LP + Perp Hedge`
             : `Auto-zap ~${sPct}% USDC→SUI to match${tickNote} (${uPct}% USDC / ${sPct}% SUI)`;
         } else {
-          depSplitEl.textContent = data.hedgingEnabled
-            ? '50% LP Pool + 50% Bluefin Hedge'
-            : 'CLMM Zap (auto-balanced to active ticks)';
+          depSplitEl.textContent = 'CLMM Zap (auto-balanced to active ticks)';
         }
       }
       const depAvailEl = document.getElementById('depositAvailLabel');
       if (depAvailEl) {
-        depAvailEl.textContent = isLiveVault && currentExecutionMode === 'LIVE'
-          ? 'Live Mainnet USDC Zap'
-          : 'Single-Sided USDC Deposit';
+        depAvailEl.textContent = isSelectedVaultDn
+          ? 'Pure USDC · Zero-Swap NAVI Borrow Hedge'
+          : (isLiveVault && currentExecutionMode === 'LIVE'
+            ? 'Live Mainnet USDC Zap'
+            : 'Single-Sided USDC Deposit');
       }
 
       // Audit Events Feed
@@ -2314,7 +2345,17 @@
 
       const capEl = document.getElementById('previewHedgeCapacity');
       if (capEl) {
-        if (!currentHedgingEnabled) {
+        if (isSelectedVaultDn) {
+          const remCap = Number(currentVaultAllocation?.remainingCapUsd ?? Math.max(0, 500 - currentVaultTvlUsd));
+          const hf = Number(currentVaultAllocation?.healthFactor || lastDnStatus?.snapshot?.health?.healthFactor || 0);
+          if (amount > remCap && remCap >= 0) {
+            capEl.textContent = `⚠️ Exceeds remaining TVL cap ($${remCap.toFixed(2)} available)`;
+            capEl.style.color = 'var(--amber)';
+          } else {
+            capEl.textContent = `✅ 100% On-Chain NAVI Hedge (HF ${hf > 0 ? hf.toFixed(2) + 'x' : 'Safe'} · Cap left $${remCap.toFixed(2)})`;
+            capEl.style.color = 'var(--green)';
+          }
+        } else if (!currentHedgingEnabled) {
           capEl.textContent = lastDnStatus?.deployed
             ? 'CLMM-Only (This Vault) · On-Chain NAVI DN Vault Live'
             : 'CLMM-Only (Unhedged)';
@@ -2427,9 +2468,17 @@
           return;
         }
 
-        showNotice('success', `Preparing live Mainnet Zap PTB for $${amount.toFixed(2)} USDC (${gasPriorityMultiplier}x priority gas)...`);
+        const isDn = Boolean(isSelectedVaultDn);
+        showNotice(
+          'success',
+          isDn
+            ? `Preparing Delta-Neutral NAVI+Cetus Deposit PTB for $${amount.toFixed(2)} USDC (${gasPriorityMultiplier}x priority gas)...`
+            : `Preparing live Mainnet Zap PTB for $${amount.toFixed(2)} USDC (${gasPriorityMultiplier}x priority gas)...`
+        );
         try {
-          const prepRes = await fetch('/api/vault/deposit/prepare', {
+          const prepUrl = isDn ? '/api/dn/deposit/prepare' : '/api/vault/deposit/prepare';
+          const execUrl = isDn ? '/api/dn/deposit/execute' : '/api/vault/deposit/execute';
+          const prepRes = await fetch(prepUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ userAddress: currentWallet.address, amountUsdc: amount, vault: selectedVaultKey, gasPriorityMultiplier })
@@ -2443,13 +2492,15 @@
           const s = prep.summary || {};
           showNotice(
             'success',
-            `Swapping ~$${(s.swapUsdcAmount || 0).toFixed(3)} USDC (${s.swapPctOfDeposit || 0}%) to SUI & adding to CLMM LP. Confirm in ${signingCtx.wallet.name}...`
+            isDn
+              ? `Depositing $${amount.toFixed(2)} USDC (~67% NAVI collateral + zero-swap SUI borrow into Cetus LP). Est. ${Number(s.estSharesOut || 0).toLocaleString()} DnVaultShares. Confirm in ${signingCtx.wallet.name}...`
+              : `Swapping ~$${(s.swapUsdcAmount || 0).toFixed(3)} USDC (${s.swapPctOfDeposit || 0}%) to SUI & adding to CLMM LP. Confirm in ${signingCtx.wallet.name}...`
           );
 
           const signed = await signPreparedTxWithWallet(signingCtx, prep.txJson);
-          showNotice('success', 'Signature received. Broadcasting atomic Zap Deposit to Sui Mainnet...');
+          showNotice('success', isDn ? 'Signature received. Broadcasting atomic Delta-Neutral Deposit to Sui Mainnet...' : 'Signature received. Broadcasting atomic Zap Deposit to Sui Mainnet...');
 
-          const execRes = await fetch('/api/vault/deposit/execute', {
+          const execRes = await fetch(execUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -2460,14 +2511,16 @@
           });
           const execJson = await execRes.json();
           if (execJson.success) {
-            const syncNote = execJson.hedgeSyncTriggered ? ' · Bluefin 1x Short sync triggered!' : '';
+            const mintedShares = isDn ? Number(s.estSharesOut || 0) : Number(s.sharesToMint || 0);
             showNotice(
               'success',
-              `🎉 Live Mainnet Zap Deposit confirmed! Minted ${Number(s.sharesToMint || 0).toLocaleString()} VaultShares${syncNote}`,
+              isDn
+                ? `🎉 Delta-Neutral Deposit confirmed! Minted ~${mintedShares.toLocaleString()} DnVaultShares (100% hedged on NAVI)`
+                : `🎉 Live Mainnet Zap Deposit confirmed! Minted ${mintedShares.toLocaleString()} VaultShares`,
               execJson.result.digest
             );
             clientVaultCache.clear();
-            fetchStatus({ showLoading: true });
+            fetchStatus({ showLoading: true, forceDn: true });
           } else {
             const isCongested = execJson.code === 'SHARED_OBJECT_CONGESTION' || String(execJson.error || '').includes('Congestion');
             if (isCongested) {
@@ -2554,7 +2607,12 @@
       let usdcPart = totalUsd / 2;
       let suiPart = usdcPart / Math.max(currentSpotPrice, 0.01);
 
-      if (isLiveVault && currentVaultAllocation && Number(currentVaultAllocation.totalShares) > 0) {
+      if (isSelectedVaultDn && currentVaultAllocation && Number(currentVaultAllocation.totalShares) > 0) {
+        const frac = Math.min(1, Math.max(0, shares / Number(currentVaultAllocation.totalShares)));
+        totalUsd = currentVaultTvlUsd * frac;
+        usdcPart = totalUsd;
+        suiPart = 0;
+      } else if (isLiveVault && currentVaultAllocation && Number(currentVaultAllocation.totalShares) > 0) {
         const frac = Math.min(1, Math.max(0, shares / Number(currentVaultAllocation.totalShares)));
         usdcPart = (currentVaultAllocation.totalUsdc || 0) * frac;
         suiPart = (currentVaultAllocation.totalSui || 0) * frac;
@@ -2565,9 +2623,11 @@
       const monthlyForegone = annualForegone / 12;
 
       document.getElementById('previewWithdrawUsd').textContent = '$' + totalUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 }) + ' USD';
-      document.getElementById('previewWithdrawSplit').textContent = withdrawExitInUsdc
-        ? `~$${(totalUsd * 0.998).toFixed(4)} USDC (100% USDC Auto-Swap)`
-        : `$${usdcPart.toFixed(4)} USDC + ${suiPart.toFixed(4)} SUI`;
+      document.getElementById('previewWithdrawSplit').textContent = isSelectedVaultDn
+        ? `~$${totalUsd.toFixed(4)} Pure Native USDC (NAVI unwind + Cetus LP exit)`
+        : (withdrawExitInUsdc
+          ? `~$${(totalUsd * 0.998).toFixed(4)} USDC (100% USDC Auto-Swap)`
+          : `$${usdcPart.toFixed(4)} USDC + ${suiPart.toFixed(4)} SUI`);
       const wdYieldEl = document.getElementById('previewWithdrawYieldImpact');
       if (wdYieldEl) {
         wdYieldEl.textContent = totalUsd > 0
@@ -2606,12 +2666,24 @@
           return;
         }
 
-        showNotice('success', `Preparing live Mainnet Withdraw PTB for ${sharesInt.toLocaleString()} shares (${gasPriorityMultiplier}x priority gas)...`);
+        const isDn = Boolean(isSelectedVaultDn);
+        showNotice(
+          'success',
+          isDn
+            ? `Preparing Delta-Neutral Pure USDC Withdraw PTB for ${sharesInt.toLocaleString()} DnVaultShares (${gasPriorityMultiplier}x priority gas)...`
+            : `Preparing live Mainnet Withdraw PTB for ${sharesInt.toLocaleString()} shares (${gasPriorityMultiplier}x priority gas)...`
+        );
         try {
-          const prepRes = await fetch('/api/vault/withdraw/prepare', {
+          const prepUrl = isDn ? '/api/dn/withdraw/prepare' : '/api/vault/withdraw/prepare';
+          const execUrl = isDn ? '/api/dn/withdraw/execute' : '/api/vault/withdraw/execute';
+          const prepRes = await fetch(prepUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ userAddress: currentWallet.address, shares: String(sharesInt), vault: selectedVaultKey, exitInUsdc: withdrawExitInUsdc, gasPriorityMultiplier })
+            body: JSON.stringify(
+              isDn
+                ? { userAddress: currentWallet.address, shares: String(sharesInt), gasPriorityMultiplier }
+                : { userAddress: currentWallet.address, shares: String(sharesInt), vault: selectedVaultKey, exitInUsdc: withdrawExitInUsdc, gasPriorityMultiplier }
+            )
           });
           const prep = await prepRes.json();
           if (!prep.success) {
@@ -2621,18 +2693,20 @@
           }
 
           const s = prep.summary || {};
-          const estDesc = s.exitInUsdc
-            ? `~$${(s.estOutUsdc || 0).toFixed(4)} USDC (100% USDC Auto-Swap)`
-            : `${(s.estOutUsdc || 0).toFixed(4)} USDC + ${(s.estOutSui || 0).toFixed(4)} SUI`;
+          const estDesc = isDn
+            ? `~$${Number(s.estUsdcOut || 0).toFixed(4)} Pure Native USDC (NAVI debt repaid + collateral returned)`
+            : (s.exitInUsdc
+              ? `~$${(s.estOutUsdc || 0).toFixed(4)} USDC (100% USDC Auto-Swap)`
+              : `${(s.estOutUsdc || 0).toFixed(4)} USDC + ${(s.estOutSui || 0).toFixed(4)} SUI`);
           showNotice(
             'success',
             `Est. return: ${estDesc}. Confirm in ${signingCtx.wallet.name}...`
           );
 
           const signed = await signPreparedTxWithWallet(signingCtx, prep.txJson);
-          showNotice('success', 'Signature received. Broadcasting atomic Redemption to Sui Mainnet...');
+          showNotice('success', isDn ? 'Signature received. Broadcasting atomic Delta-Neutral Redemption to Sui Mainnet...' : 'Signature received. Broadcasting atomic Redemption to Sui Mainnet...');
 
-          const execRes = await fetch('/api/vault/withdraw/execute', {
+          const execRes = await fetch(execUrl, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
@@ -2643,10 +2717,15 @@
           });
           const execJson = await execRes.json();
           if (execJson.success) {
-            const syncNote = execJson.hedgeSyncTriggered ? ' · Bluefin short rebalance triggered!' : '';
-            showNotice('success', `🎉 Live Mainnet Redemption confirmed! Burned ${sharesInt.toLocaleString()} VaultShares${syncNote}`, execJson.result.digest);
+            showNotice(
+              'success',
+              isDn
+                ? `🎉 Delta-Neutral Redemption confirmed! Burned ${sharesInt.toLocaleString()} DnVaultShares -> Pure USDC returned`
+                : `🎉 Live Mainnet Redemption confirmed! Burned ${sharesInt.toLocaleString()} VaultShares`,
+              execJson.result.digest
+            );
             clientVaultCache.clear();
-            fetchStatus({ showLoading: true });
+            fetchStatus({ showLoading: true, forceDn: true });
           } else {
             console.error('[Withdraw Execute Failed]', execJson);
             const isCongested = execJson.code === 'SHARED_OBJECT_CONGESTION' || String(execJson.error || '').includes('Congestion');
