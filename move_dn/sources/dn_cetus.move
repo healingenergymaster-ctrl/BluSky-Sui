@@ -19,6 +19,7 @@ module blusky_dn_vault::dn_cetus {
     use cetusclmm::config::GlobalConfig as CetusGlobalConfig;
     use cetusclmm::pool::{Self as cetus_pool, Pool as CetusPool};
     use cetusclmm::position::{Self as cetus_position, Position as CetusPosition};
+    use cetusclmm::rewarder::RewarderGlobalVault as CetusRewarderGlobalVault;
     use oracle::oracle::PriceOracle as NaviPriceOracle;
     use lending_core::incentive_v2::Incentive as NaviIncentiveV2;
     use lending_core::incentive_v3::{Incentive as NaviIncentiveV3, RewardFund as NaviRewardFund};
@@ -121,6 +122,12 @@ module blusky_dn_vault::dn_cetus {
         gross_base: u64,
         perf_fee_quote: u64,
         perf_fee_base: u64,
+    }
+
+    public struct DnCetusRewardCollectedEvent has copy, drop {
+        vault_id: ID,
+        treasury: address,
+        reward_amount: u64,
     }
 
     // --- Vault Shared Object ---
@@ -1115,6 +1122,9 @@ module blusky_dn_vault::dn_cetus {
         } else {
             (balance::zero<QuoteCoin>(), balance::zero<BaseCoin>())
         };
+        let (post_fee_q, post_fee_b) = cetus_pool::collect_fee(cetus_config, cetus_pool, &old_pos, false);
+        balance::join(&mut rem_q, post_fee_q);
+        balance::join(&mut rem_b, post_fee_b);
         cetus_pool::close_position(cetus_config, cetus_pool, old_pos);
 
         balance::join(&mut rem_q, dn_core::take_all_idle_quote(&mut vault.core));
@@ -1633,6 +1643,47 @@ module blusky_dn_vault::dn_cetus {
             rule_ids,
             ctx,
         )
+    }
+
+    /// Collects accrued Cetus CLMM rewarder emissions (e.g. CETUS) on the active position
+    /// and routes any non-zero reward directly to `fee_treasury` (admin-controlled).
+    /// Must be invoked before `rebalance_range` on pools with active rewarders so Cetus
+    /// `close_position` cleanliness invariant (`reward_amount_owed == 0`) passes.
+    public fun collect_cetus_reward<QuoteCoin, BaseCoin, RewardCoin>(
+        vault: &mut DnCetusVault<QuoteCoin, BaseCoin>,
+        op_cap: &DnOperatorCap,
+        cetus_config: &CetusGlobalConfig,
+        cetus_pool: &mut CetusPool<QuoteCoin, BaseCoin>,
+        rewarder_vault: &mut CetusRewarderGlobalVault,
+        clock: &Clock,
+        ctx: &mut TxContext,
+    ) {
+        dn_core::assert_version(&vault.core);
+        dn_core::assert_operator(&vault.core, op_cap);
+        assert_pinned_cetus(vault, cetus_config, cetus_pool);
+        assert!(option::is_some(&vault.position), EPositionNotInitialized);
+
+        let pos = option::borrow(&vault.position);
+        let reward_bal = cetus_pool::collect_reward<QuoteCoin, BaseCoin, RewardCoin>(
+            cetus_config,
+            cetus_pool,
+            pos,
+            rewarder_vault,
+            true,
+            clock,
+        );
+        let amt = balance::value(&reward_bal);
+        let treasury = dn_core::fee_treasury(&vault.core);
+        if (amt > 0) {
+            transfer::public_transfer(coin::from_balance(reward_bal, ctx), treasury);
+        } else {
+            balance::destroy_zero(reward_bal);
+        };
+        event::emit(DnCetusRewardCollectedEvent {
+            vault_id: object::id(vault),
+            treasury,
+            reward_amount: amt,
+        });
     }
 
     public fun migrate_version<QuoteCoin, BaseCoin>(

@@ -634,6 +634,28 @@ export class DnVaultPtbBuilder {
     tx.setSender(operatorAddress);
     await this.naviService.appendOraclePriceUpdates(tx, ['SUI', 'USDC'], { includePythVaa });
 
+    // Collect all active Cetus CLMM rewarders (e.g. CETUS emissions) before closing the old position
+    // so Cetus `close_position` cleanliness invariant (`reward_amount_owed == 0`) passes.
+    const rewarderVaultId = this.cetusService.contracts?.rewarderGlobalVaultId;
+    const rewardCoins = Array.isArray(snap.pool?.rewarders) ? snap.pool.rewarders : [];
+    if (rewarderVaultId && rewardCoins.length > 0) {
+      for (const rewardCoinType of rewardCoins) {
+        if (!rewardCoinType) continue;
+        tx.moveCall({
+          target: `${p.callPackageId}::dn_cetus::collect_cetus_reward`,
+          typeArguments: [p.quoteCoinType, p.baseCoinType, rewardCoinType],
+          arguments: [
+            tx.object(vaultId),
+            tx.object(operatorCapId),
+            tx.object(p.cetusConfigId),
+            tx.object(p.cetusPoolId),
+            tx.object(rewarderVaultId),
+            tx.object('0x6')
+          ]
+        });
+      }
+    }
+
     tx.moveCall({
       target: `${p.callPackageId}::dn_cetus::rebalance_range`,
       typeArguments: [p.quoteCoinType, p.baseCoinType],
@@ -655,7 +677,28 @@ export class DnVaultPtbBuilder {
         tx.pure.u64(lpQuoteRaw)
       ]
     });
-    return { tx, lowerTick: lt, upperTick: ut, targetLpQuoteRaw: lpQuoteRaw.toString() };
+    return { tx, lowerTick: lt, upperTick: ut, targetLpQuoteRaw: lpQuoteRaw.toString(), rewardCoins };
+  }
+
+  /**
+   * Builds Admin PTB for `dn_cetus::migrate_version<USDC, SUI>` after a package upgrade.
+   */
+  buildMigrateVersionTx({
+    adminAddress,
+    vaultId = getDnVaultConfig().vaultObjectId,
+    adminCapId = getDnVaultConfig().adminCapId,
+    packageId,
+    callPackageId
+  }) {
+    const p = this._resolvePackages({ packageId, callPackageId });
+    const tx = new Transaction();
+    tx.setSender(adminAddress);
+    tx.moveCall({
+      target: `${p.callPackageId}::dn_cetus::migrate_version`,
+      typeArguments: [p.quoteCoinType, p.baseCoinType],
+      arguments: [tx.object(vaultId), tx.object(adminCapId)]
+    });
+    return tx;
   }
 
   /**

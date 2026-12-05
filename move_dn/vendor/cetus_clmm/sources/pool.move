@@ -5,6 +5,7 @@ module cetusclmm::pool {
     use sui::table::{Self, Table};
     use cetusclmm::config::GlobalConfig;
     use cetusclmm::position::{Self, Position};
+    use cetusclmm::rewarder::{Self, RewarderGlobalVault};
 
     const E18: u256 = 1_000_000_000_000_000_000;
     const FEE_DENOM: u256 = 1_000_000;
@@ -24,6 +25,7 @@ module cetusclmm::pool {
         single_sided_b_only: bool,
         pos_a: Table<ID, u64>,
         pos_b: Table<ID, u64>,
+        pos_reward: Table<ID, u64>,
     }
 
     public struct AddLiquidityReceipt<phantom CoinTypeA, phantom CoinTypeB> {
@@ -82,6 +84,7 @@ module cetusclmm::pool {
         let pid = object::id(&pos);
         table::add(&mut pool.pos_a, pid, 0);
         table::add(&mut pool.pos_b, pid, 0);
+        table::add(&mut pool.pos_reward, pid, 0);
         pos
     }
 
@@ -92,6 +95,10 @@ module cetusclmm::pool {
     ) {
         assert!(position::pool_id(&position_nft) == object::id(pool), 10);
         let pid = object::id(&position_nft);
+        if (table::contains(&pool.pos_reward, pid)) {
+            let rem_reward = table::remove(&mut pool.pos_reward, pid);
+            assert!(rem_reward == 0, 7);
+        };
         if (table::contains(&pool.pos_a, pid)) { let _ = table::remove(&mut pool.pos_a, pid); };
         if (table::contains(&pool.pos_b, pid)) { let _ = table::remove(&mut pool.pos_b, pid); };
         position::destroy_position(position_nft);
@@ -203,6 +210,27 @@ module cetusclmm::pool {
         (fa, fb)
     }
 
+    public fun collect_reward<CoinTypeA, CoinTypeB, CoinTypeC>(
+        _config: &GlobalConfig,
+        pool: &mut Pool<CoinTypeA, CoinTypeB>,
+        position_nft: &Position,
+        vault: &mut RewarderGlobalVault,
+        _recalculate: bool,
+        _clock: &Clock,
+    ): Balance<CoinTypeC> {
+        assert!(position::pool_id(position_nft) == object::id(pool), 3);
+        let pid = object::id(position_nft);
+        let owed = if (table::contains(&pool.pos_reward, pid)) {
+            let r_ref = table::borrow_mut(&mut pool.pos_reward, pid);
+            let amt = *r_ref;
+            *r_ref = 0;
+            amt
+        } else {
+            0
+        };
+        rewarder::withdraw_reward<CoinTypeC>(vault, owed)
+    }
+
     public fun flash_swap<CoinTypeA, CoinTypeB>(
         _config: &GlobalConfig,
         pool: &mut Pool<CoinTypeA, CoinTypeB>,
@@ -305,6 +333,7 @@ module cetusclmm::pool {
             single_sided_b_only: false,
             pos_a: table::new<ID, u64>(ctx),
             pos_b: table::new<ID, u64>(ctx),
+            pos_reward: table::new<ID, u64>(ctx),
         }
     }
 
@@ -353,6 +382,19 @@ module cetusclmm::pool {
     }
 
     #[test_only]
+    public fun set_position_reward_for_testing<CoinTypeA, CoinTypeB>(
+        pool: &mut Pool<CoinTypeA, CoinTypeB>,
+        position_id: ID,
+        reward_owed: u64,
+    ) {
+        if (table::contains(&pool.pos_reward, position_id)) {
+            *table::borrow_mut(&mut pool.pos_reward, position_id) = reward_owed;
+        } else {
+            table::add(&mut pool.pos_reward, position_id, reward_owed);
+        };
+    }
+
+    #[test_only]
     public fun destroy_for_testing<CoinTypeA, CoinTypeB>(pool: Pool<CoinTypeA, CoinTypeB>) {
         let Pool {
             id,
@@ -367,6 +409,7 @@ module cetusclmm::pool {
             single_sided_b_only: _,
             pos_a,
             pos_b,
+            pos_reward,
         } = pool;
         balance::destroy_for_testing(bal_a);
         balance::destroy_for_testing(bal_b);
@@ -374,6 +417,7 @@ module cetusclmm::pool {
         balance::destroy_for_testing(fee_b);
         table::drop(pos_a);
         table::drop(pos_b);
+        table::drop(pos_reward);
         object::delete(id);
     }
 }

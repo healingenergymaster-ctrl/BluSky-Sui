@@ -4,6 +4,9 @@
 // Usage:
 //   node scripts/deploy_dn_vault_mainnet.mjs --dry-run                       # Safe simulation (default)
 //   node scripts/deploy_dn_vault_mainnet.mjs --publish                       # Publish Move package to Mainnet
+//   node scripts/deploy_dn_vault_mainnet.mjs --upgrade [--dry-run]           # Upgrade existing package via UpgradeCap
+//   node scripts/deploy_dn_vault_mainnet.mjs --migrate [--dry-run]           # Migrate vault version via AdminCap
+//   node scripts/deploy_dn_vault_mainnet.mjs --rebalance [--dry-run]         # Collect Cetus rewards & rebalance range
 //   node scripts/deploy_dn_vault_mainnet.mjs --create-vault --max-tvl 500    # Create DnCetusVault ($500 cap)
 //   node scripts/deploy_dn_vault_mainnet.mjs --seed 15                       # Open initial ±10% range with $15 USDC
 
@@ -12,7 +15,9 @@ import path from 'path';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import { blake2b } from '@noble/hashes/blake2.js';
 import { Transaction } from '@mysten/sui/transactions';
+import { normalizeSuiObjectId } from '@mysten/sui/utils';
 import { WalletManager } from '../src/services/wallet.mjs';
 import { CetusService, CETUS_CONFIG } from '../src/services/cetus.mjs';
 import { DnVaultPtbBuilder, getDnVaultConfig } from '../src/ptb/dnVaultBuilder.mjs';
@@ -122,6 +127,223 @@ async function resolveTransitiveMainnetDeps(baseDeps) {
   return [...byOriginal.values()].map((v) => v.upgradedId);
 }
 
+/**
+ * Computes Sui's exact `MovePackage::compute_digest_for_modules_and_deps(modules, dependencies)`:
+ * Blake2b-256 over lexicographically sorted 32-byte components:
+ *   - Blake2b-256(moduleBytes) for each compiled module
+ *   - raw 32-byte ObjectID for each dependency address
+ */
+function computeSuiPackageDigest(modulesBase64, dependenciesHex) {
+  const components = [];
+  for (const modB64 of modulesBase64) {
+    const modBytes = Buffer.from(modB64, 'base64');
+    components.push(Buffer.from(blake2b(modBytes, { dkLen: 32 })));
+  }
+  for (const depHex of dependenciesHex) {
+    const norm = normalizeSuiObjectId(depHex).replace(/^0x/, '');
+    components.push(Buffer.from(norm, 'hex'));
+  }
+  components.sort((a, b) => Buffer.compare(a, b));
+  const combined = Buffer.concat(components);
+  return Array.from(blake2b(combined, { dkLen: 32 }));
+}
+
+function updatePublishedMainnet(newPackageId) {
+  if (!fs.existsSync(publishedTomlPath)) return;
+  let toml = fs.readFileSync(publishedTomlPath, 'utf8');
+  const secIdx = toml.indexOf('[published.mainnet]');
+  if (secIdx === -1) return;
+  const head = toml.slice(0, secIdx);
+  let tail = toml.slice(secIdx);
+  tail = tail.replace(/published-at = "[^"]+"/, `published-at = "${newPackageId}"`);
+  tail = tail.replace(/version = (\d+)/, (_, v) => `version = ${Number(v) + 1}`);
+  fs.writeFileSync(publishedTomlPath, head + tail, 'utf8');
+}
+
+async function runUpgrade({ dryRun, sender, keypair, grpcClient }) {
+  const originalPkg = process.env.DN_VAULT_PACKAGE_ID;
+  const currentCallPkg = process.env.DN_VAULT_CALL_PACKAGE_ID || originalPkg;
+  const upgradeCapId = process.env.DN_VAULT_UPGRADE_CAP;
+  if (!originalPkg || !currentCallPkg || !upgradeCapId) {
+    throw new Error('DN_VAULT_PACKAGE_ID, DN_VAULT_CALL_PACKAGE_ID, and DN_VAULT_UPGRADE_CAP must be set in .env');
+  }
+
+  console.log('🔨 Building upgraded blusky_dn_vault (move_dn) for Sui Mainnet...');
+  const suiCli = getSuiCli();
+  const buildOut = execSync(
+    `"${suiCli}" move --client.env mainnet build --build-env mainnet --dump-bytecode-as-base64 --path move_dn`,
+    { cwd: rootDir, encoding: 'utf8' }
+  );
+  const jsonLine = buildOut.slice(buildOut.lastIndexOf('{"modules":'));
+  const compiled = JSON.parse(jsonLine);
+
+  // Sanity-check our digest helper against Sui CLI's own compiled.digest
+  const cliCheckDigest = computeSuiPackageDigest(compiled.modules, compiled.dependencies);
+  const matchesCli = Array.isArray(compiled.digest)
+    && cliCheckDigest.length === compiled.digest.length
+    && cliCheckDigest.every((b, i) => b === compiled.digest[i]);
+  if (!matchesCli) {
+    throw new Error('Package digest helper mismatch against sui move build compiled.digest!');
+  }
+
+  const totalBytes = compiled.modules.reduce((acc, m) => acc + Buffer.from(m, 'base64').length, 0);
+  console.log(`📦 Compiled ${compiled.modules.length} modules (${totalBytes} bytes). Resolving Mainnet linkages...`);
+  const dependencies = await resolveTransitiveMainnetDeps(compiled.dependencies);
+  const upgradeDigest = computeSuiPackageDigest(compiled.modules, dependencies);
+  console.log(`🔗 Resolved ${dependencies.length} deduplicated Mainnet dependencies. Digest verified.`);
+
+  const tx = new Transaction();
+  tx.setSender(sender);
+  tx.setGasBudget(2_000_000_000);
+
+  const [ticket] = tx.moveCall({
+    target: '0x2::package::authorize_upgrade',
+    arguments: [
+      tx.object(upgradeCapId),
+      tx.pure.u8(0), // UpgradePolicy::COMPATIBLE
+      tx.pure.vector('u8', upgradeDigest)
+    ]
+  });
+
+  const receipt = tx.upgrade({
+    modules: compiled.modules,
+    dependencies,
+    package: currentCallPkg,
+    ticket
+  });
+
+  tx.moveCall({
+    target: '0x2::package::commit_upgrade',
+    arguments: [tx.object(upgradeCapId), receipt]
+  });
+
+  const txBytes = await tx.build({ client: grpcClient });
+  const sim = await grpcClient.simulateTransaction({
+    transaction: txBytes,
+    include: { effects: true }
+  });
+  const simRes = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
+  if (!simRes?.status?.success) {
+    throw new Error(`Upgrade simulation failed: ${JSON.stringify(simRes?.status?.error)}`);
+  }
+  const g = simRes.effects?.gasUsed;
+  const estSui = g ? (Number(g.computationCost) + Number(g.storageCost) - Number(g.storageRebate)) / 1e9 : 0;
+  console.log(`✅ Upgrade dry-run PASSED on live Sui Mainnet! Estimated gas: ${estSui.toFixed(4)} SUI`);
+
+  if (dryRun) {
+    console.log('ℹ️  Dry-run complete. Re-run with `--upgrade` (without `--dry-run`) to execute on Mainnet.');
+    return null;
+  }
+
+  const sig = await keypair.signTransaction(txBytes);
+  const execRes = await grpcClient.executeTransaction({
+    transaction: txBytes,
+    signatures: [sig.signature],
+    include: { effects: true, objectTypes: true }
+  });
+  const txRec = execRes.$kind === 'Transaction' ? execRes.Transaction : execRes.FailedTransaction;
+  if (!txRec?.status?.success) {
+    throw new Error(`Upgrade execution failed: ${JSON.stringify(txRec?.status?.error)}`);
+  }
+  await grpcClient.waitForTransaction({ digest: txRec.digest });
+
+  const pkgChange = (txRec.effects?.changedObjects || []).find(
+    (c) => c.outputState === 'PackageWrite'
+  );
+  const newPackageId = pkgChange?.objectId;
+  if (!newPackageId) {
+    throw new Error('Upgrade succeeded on-chain, but could not parse new Package ID from effects');
+  }
+
+  process.env.DN_VAULT_CALL_PACKAGE_ID = newPackageId;
+  upsertEnvVars({ DN_VAULT_CALL_PACKAGE_ID: newPackageId });
+  updatePublishedMainnet(newPackageId);
+
+  console.log(`🚀 Upgraded blusky_dn_vault on Mainnet! Digest: ${txRec.digest}`);
+  console.log(`   DN_VAULT_PACKAGE_ID (unchanged): ${originalPkg}`);
+  console.log(`   DN_VAULT_CALL_PACKAGE_ID (new):  ${newPackageId}`);
+  return { newPackageId, digest: txRec.digest };
+}
+
+async function runMigrate({ dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = getDnVaultConfig();
+  if (!cfg.vaultObjectId || !cfg.adminCapId || !cfg.callPackageId) {
+    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_ADMIN_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+  }
+  console.log(`🔄 Migrating DnCetusVault ${cfg.vaultObjectId} using callPackageId ${cfg.callPackageId}...`);
+  const tx = builder.buildMigrateVersionTx({
+    adminAddress: sender,
+    vaultId: cfg.vaultObjectId,
+    adminCapId: cfg.adminCapId,
+    packageId: cfg.packageId,
+    callPackageId: cfg.callPackageId
+  });
+  tx.setGasBudget(50_000_000);
+  const txBytes = await tx.build({ client: grpcClient });
+  const sim = await grpcClient.simulateTransaction({ transaction: txBytes, include: { effects: true } });
+  const simRes = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
+  if (!simRes?.status?.success) {
+    throw new Error(`migrate_version simulation failed: ${JSON.stringify(simRes?.status?.error)}`);
+  }
+  console.log('✅ migrate_version dry-run PASSED!');
+  if (dryRun) return null;
+
+  const sig = await keypair.signTransaction(txBytes);
+  const execRes = await grpcClient.executeTransaction({
+    transaction: txBytes,
+    signatures: [sig.signature],
+    include: { effects: true }
+  });
+  const txRec = execRes.$kind === 'Transaction' ? execRes.Transaction : execRes.FailedTransaction;
+  if (!txRec?.status?.success) {
+    throw new Error(`migrate_version execution failed: ${JSON.stringify(txRec?.status?.error)}`);
+  }
+  await grpcClient.waitForTransaction({ digest: txRec.digest });
+  console.log(`🚀 Vault migrated to latest version! Digest: ${txRec.digest}`);
+  return { digest: txRec.digest };
+}
+
+async function runRebalance({ dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = getDnVaultConfig();
+  if (!cfg.vaultObjectId || !cfg.operatorCapId || !cfg.callPackageId) {
+    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_OPERATOR_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+  }
+  console.log(`⚡ Building Cetus reward collection + atomic rebalance_range for ${cfg.vaultObjectId}...`);
+  const { tx, lowerTick, upperTick, targetLpQuoteRaw, rewardCoins } = await builder.buildRebalanceRangeTx({
+    operatorAddress: sender,
+    vaultId: cfg.vaultObjectId,
+    operatorCapId: cfg.operatorCapId,
+    cetusPoolId: cfg.cetusPoolId,
+    packageId: cfg.packageId,
+    callPackageId: cfg.callPackageId,
+    includePythVaa: hasFlag('--pyth-vaa')
+  });
+  console.log(`   Target ticks: [${lowerTick}, ${upperTick}], targetLpQuoteRaw=${targetLpQuoteRaw}, rewarders=${rewardCoins.length}`);
+  tx.setGasBudget(150_000_000);
+  const txBytes = await tx.build({ client: grpcClient });
+  const sim = await grpcClient.simulateTransaction({ transaction: txBytes, include: { effects: true, events: true } });
+  const simRes = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
+  if (!simRes?.status?.success) {
+    throw new Error(`rebalance_range simulation failed: ${JSON.stringify(simRes?.status?.error)}`);
+  }
+  console.log('✅ collect_cetus_reward + rebalance_range dry-run PASSED!');
+  if (dryRun) return null;
+
+  const sig = await keypair.signTransaction(txBytes);
+  const execRes = await grpcClient.executeTransaction({
+    transaction: txBytes,
+    signatures: [sig.signature],
+    include: { effects: true, events: true }
+  });
+  const txRec = execRes.$kind === 'Transaction' ? execRes.Transaction : execRes.FailedTransaction;
+  if (!txRec?.status?.success) {
+    throw new Error(`rebalance_range execution failed: ${JSON.stringify(txRec?.status?.error)}`);
+  }
+  await grpcClient.waitForTransaction({ digest: txRec.digest });
+  console.log(`🚀 Rebalanced & re-hedged on live Mainnet! Digest: ${txRec.digest}`);
+  return { digest: txRec.digest };
+}
+
 async function runPublish({ dryRun, sender, keypair, grpcClient }) {
   console.log('🔨 Building blusky_dn_vault (move_dn) for Sui Mainnet...');
   const suiCli = getSuiCli();
@@ -139,7 +361,7 @@ async function runPublish({ dryRun, sender, keypair, grpcClient }) {
 
   const tx = new Transaction();
   tx.setSender(sender);
-  tx.setGasBudget(500_000_000);
+  tx.setGasBudget(2_000_000_000);
   const [upgradeCap] = tx.publish({ modules: compiled.modules, dependencies });
   tx.transferObjects([upgradeCap], tx.pure.address(sender));
 
@@ -316,9 +538,12 @@ async function runSeedVault({ dryRun, sender, keypair, grpcClient, cetusService,
 
 async function main() {
   const doPublish = hasFlag('--publish');
+  const doUpgrade = hasFlag('--upgrade');
+  const doMigrate = hasFlag('--migrate');
+  const doRebalance = hasFlag('--rebalance');
   const doCreate = hasFlag('--create-vault');
   const doSeed = hasFlag('--seed');
-  const dryRun = hasFlag('--dry-run') || (!doPublish && !doCreate && !doSeed);
+  const dryRun = hasFlag('--dry-run') || (!doPublish && !doUpgrade && !doMigrate && !doRebalance && !doCreate && !doSeed);
 
   const wallet = new WalletManager(process.env.SUI_PRIVATE_KEY);
   const sender = wallet.isConfigured()
@@ -332,14 +557,22 @@ async function main() {
   const grpcClient = cetusService.getGrpcClient();
   const builder = new DnVaultPtbBuilder({ cetusService, grpcClient });
 
-  if (doPublish || dryRun) {
+  if (doUpgrade) {
+    await runUpgrade({ dryRun, sender, keypair, grpcClient });
+  } else if (doPublish || (dryRun && !doMigrate && !doRebalance && !doCreate && !doSeed)) {
     await runPublish({ dryRun, sender, keypair, grpcClient });
   }
+  if (doMigrate) {
+    await runMigrate({ dryRun, sender, keypair, grpcClient, builder });
+  }
+  if (doRebalance) {
+    await runRebalance({ dryRun, sender, keypair, grpcClient, builder });
+  }
   if (doCreate) {
-    await runCreateVault({ dryRun: false, sender, keypair, grpcClient, builder });
+    await runCreateVault({ dryRun, sender, keypair, grpcClient, builder });
   }
   if (doSeed) {
-    await runSeedVault({ dryRun: false, sender, keypair, grpcClient, cetusService, builder });
+    await runSeedVault({ dryRun, sender, keypair, grpcClient, cetusService, builder });
   }
 }
 

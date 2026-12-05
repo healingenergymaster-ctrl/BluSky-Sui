@@ -9,6 +9,7 @@ module blusky_dn_vault::dn_vault_tests {
     use sui_system::sui_system::SuiSystemState;
     use cetusclmm::config::{Self as cetus_cfg, GlobalConfig as CetusGlobalConfig};
     use cetusclmm::pool::{Self as cetus_pool, Pool as CetusPool};
+    use cetusclmm::rewarder::{Self as cetus_rewarder};
     use oracle::oracle::{Self as navi_oracle, PriceOracle as NaviPriceOracle};
     use lending_core::incentive_v2::{Self as navi_inc_v2, Incentive as NaviIncentiveV2};
     use lending_core::incentive_v3::{Self as navi_inc_v3, Incentive as NaviIncentiveV3};
@@ -18,9 +19,10 @@ module blusky_dn_vault::dn_vault_tests {
     use blusky_dn_vault::dn_core::{Self, DnAdminCap, DnOperatorCap, DnVaultShare};
     use blusky_dn_vault::dn_cetus::{Self, DnCetusVault};
 
-    // Mock tokens mirroring Mainnet decimals: USDC (6 dec), SUI (9 dec)
+    // Mock tokens mirroring Mainnet decimals: USDC (6 dec), SUI (9 dec), CETUS rewarder
     public struct USDC has drop {}
     public struct SUI_TOK has drop {}
+    public struct CETUS_TOK has drop {}
 
     const ADMIN: address = @0xAD;
     const ALICE: address = @0xA1;
@@ -938,6 +940,120 @@ module blusky_dn_vault::dn_vault_tests {
 
         transfer::public_transfer(share_seed, ADMIN);
         teardown_env(env, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    #[test]
+    #[expected_failure(abort_code = 7, location = cetusclmm::pool)]
+    fun test_rebalance_aborts_if_cetus_rewarder_unclaimed() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (env, share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+        let TestEnv {
+            cetus_cfg,
+            mut cetus_pool,
+            mut navi_storage,
+            navi_oracle,
+            mut navi_usdc_pool,
+            mut navi_sui_pool,
+            mut navi_inc_v2,
+            mut navi_inc_v3,
+            clock,
+        } = env;
+
+        ts::next_tx(&mut scenario, ADMIN);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            let mut sys = ts::take_shared<SuiSystemState>(&scenario);
+            let pos_id = dn_cetus::position_id(&vault);
+            cetus_pool::set_position_reward_for_testing(&mut cetus_pool, pos_id, 500_000);
+
+            dn_cetus::rebalance_range(
+                &mut vault, &op_cap, &cetus_cfg, &mut cetus_pool,
+                &mut navi_storage, &navi_oracle, &mut navi_usdc_pool, &mut navi_sui_pool,
+                &mut navi_inc_v2, &mut navi_inc_v3, &mut sys, &clock,
+                TICK_NEG_200, TICK_POS_200, 100_000_000, ts::ctx(&mut scenario),
+            );
+            ts::return_shared(sys);
+            ts::return_shared(vault);
+        };
+
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(
+            TestEnv { cetus_cfg, cetus_pool, navi_storage, navi_oracle, navi_usdc_pool, navi_sui_pool, navi_inc_v2, navi_inc_v3, clock },
+            admin_cap,
+            op_cap,
+        );
+        ts::end(scenario);
+    }
+
+    #[test]
+    fun test_collect_cetus_reward_to_treasury_then_rebalance_succeeds() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (env, share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+        let TestEnv {
+            cetus_cfg,
+            mut cetus_pool,
+            mut navi_storage,
+            navi_oracle,
+            mut navi_usdc_pool,
+            mut navi_sui_pool,
+            mut navi_inc_v2,
+            mut navi_inc_v3,
+            clock,
+        } = env;
+        let mut rewarder_vault = cetus_rewarder::create_vault_for_testing(ts::ctx(&mut scenario));
+        cetus_rewarder::add_reward_for_testing<CETUS_TOK>(
+            &mut rewarder_vault,
+            balance::create_for_testing<CETUS_TOK>(1_000_000),
+        );
+
+        ts::next_tx(&mut scenario, ADMIN);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            let mut sys = ts::take_shared<SuiSystemState>(&scenario);
+            let pos_id = dn_cetus::position_id(&vault);
+            cetus_pool::set_position_reward_for_testing(&mut cetus_pool, pos_id, 500_000);
+
+            // Step 1: Operator collects pending CETUS reward directly to admin-pinned TREASURY
+            dn_cetus::collect_cetus_reward<USDC, SUI_TOK, CETUS_TOK>(
+                &mut vault,
+                &op_cap,
+                &cetus_cfg,
+                &mut cetus_pool,
+                &mut rewarder_vault,
+                &clock,
+                ts::ctx(&mut scenario),
+            );
+
+            // Step 2: Atomic rebalance_range now passes close_position cleanly!
+            dn_cetus::rebalance_range(
+                &mut vault, &op_cap, &cetus_cfg, &mut cetus_pool,
+                &mut navi_storage, &navi_oracle, &mut navi_usdc_pool, &mut navi_sui_pool,
+                &mut navi_inc_v2, &mut navi_inc_v3, &mut sys, &clock,
+                TICK_NEG_200, TICK_POS_200, 100_000_000, ts::ctx(&mut scenario),
+            );
+            assert!(dn_cetus::rebalance_count(&vault) == 1, 90);
+            ts::return_shared(sys);
+            ts::return_shared(vault);
+        };
+
+        // Verify TREASURY received the exact 500_000 CETUS_TOK reward
+        ts::next_tx(&mut scenario, TREASURY);
+        {
+            let reward_coin = ts::take_from_sender<Coin<CETUS_TOK>>(&scenario);
+            assert!(coin::value(&reward_coin) == 500_000, 91);
+            coin::burn_for_testing(reward_coin);
+        };
+
+        cetus_rewarder::destroy_vault_for_testing<CETUS_TOK>(rewarder_vault);
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(
+            TestEnv { cetus_cfg, cetus_pool, navi_storage, navi_oracle, navi_usdc_pool, navi_sui_pool, navi_inc_v2, navi_inc_v3, clock },
+            admin_cap,
+            op_cap,
+        );
         ts::end(scenario);
     }
 }
