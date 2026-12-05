@@ -377,11 +377,14 @@ export class PositionMonitor {
         executionResult: anyRebalanced?.executionResult || null
       };
 
+      // On-Chain Delta-Neutral Vault (blusky_dn_vault: Cetus + NAVI) Keeper Cycle
+      await this.evaluateDnVaultCycle(isLiveMode, ownerAddress);
+
       this.history.push(record);
       if (this.history.length > 50) this.history.shift();
       this._persistStatus(record, primaryAnalysis, preferred.liveVaultSnapshot);
       if (this.onEvent) this.onEvent(record, primaryAnalysis, hedgeReport);
-      return { record, primaryAnalysis, cetusAnalysis, turbosAnalysis, hedgeReport };
+      return { record, primaryAnalysis, cetusAnalysis, turbosAnalysis, hedgeReport, dnVault: this.dnVaultStatus };
     }
 
     // DRY_RUN / offline simulation path
