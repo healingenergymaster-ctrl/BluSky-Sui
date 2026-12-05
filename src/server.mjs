@@ -51,6 +51,92 @@ const statusCache = new Map();
 const statusInflight = new Map();
 const STATUS_FRESH_TTL_MS = 12_000;
 const STATUS_STALE_TTL_MS = 90_000;
+const dnStatusCache = new Map();
+const dnStatusInflight = new Map();
+const DN_STATUS_FRESH_TTL_MS = 15_000;
+const DN_STATUS_STALE_TTL_MS = 90_000;
+
+async function getLiveDnStatus(address = null, requestedVaultId = null, forceFresh = false) {
+  const cfg = getDnVaultConfig();
+  const vaultId = requestedVaultId || cfg.vaultObjectId || '';
+  const cacheKey = `${vaultId.toLowerCase()}:${(address || '').toLowerCase()}`;
+  const now = Date.now();
+  const cached = dnStatusCache.get(cacheKey);
+  const ageMs = cached ? now - cached.ts : Infinity;
+
+  if (!forceFresh && cached && ageMs < DN_STATUS_FRESH_TTL_MS) {
+    return cached.data;
+  }
+
+  const startRefresh = () => {
+    if (dnStatusInflight.has(cacheKey)) return dnStatusInflight.get(cacheKey);
+    const p = (async () => {
+      const monitorDn = readMonitorStatus()?.dnVault || null;
+      const keeper = monitorDn
+        ? {
+            actionTaken: monitorDn.actionTaken || 'HOLD',
+            lastDigest: monitorDn.lastDigest || null,
+            lastError: monitorDn.lastError || null,
+            checkedAt: monitorDn.checkedAt || null
+          }
+        : null;
+
+      const naviRates = await defaultNaviService.fetchLivePoolRates();
+      if (!vaultId || !cfg.packageId) {
+        return {
+          success: true,
+          deployed: false,
+          mode: 'DELTA_NEUTRAL_NAVI',
+          network: SUI_CONFIG.network,
+          message: 'blusky_dn_vault is ready for Mainnet deployment (DN_CETUS_VAULT_OBJECT_ID not set yet)',
+          naviRates,
+          cetusPoolId: cfg.cetusPoolId,
+          keeper,
+          timestamp: new Date().toISOString()
+        };
+      }
+
+      const snapshot = await dnVaultBuilder.getVaultSnapshot(vaultId);
+      let userPosition = null;
+      if (address && snapshot) {
+        const shares = await dnVaultBuilder.listUserShares(address, vaultId);
+        const totalUserShares = shares.reduce((acc, s) => acc + BigInt(s.shares), 0n);
+        const totalShares = BigInt(snapshot.totalShares || '0');
+        const equityUsd = totalShares > 0n ? (Number(totalUserShares) / Number(totalShares)) * snapshot.navUsd : 0;
+        userPosition = {
+          address,
+          shares: totalUserShares.toString(),
+          shareObjects: shares,
+          equityUsd: Math.round(equityUsd * 10000) / 10000
+        };
+      }
+      return {
+        success: true,
+        deployed: true,
+        network: SUI_CONFIG.network,
+        snapshot,
+        userPosition,
+        naviRates,
+        keeper,
+        timestamp: new Date().toISOString()
+      };
+    })();
+    dnStatusInflight.set(cacheKey, p);
+    p.then((data) => {
+      dnStatusCache.set(cacheKey, { data, ts: Date.now() });
+    }).catch(() => {}).finally(() => {
+      dnStatusInflight.delete(cacheKey);
+    });
+    return p;
+  };
+
+  if (!forceFresh && cached && ageMs < DN_STATUS_STALE_TTL_MS) {
+    startRefresh();
+    return cached.data;
+  }
+
+  return startRefresh();
+}
 
 function getVaultRuntime(vaultKeyOrId = null) {
   const vaultConfig = resolveVaultConfig(vaultKeyOrId);
@@ -669,36 +755,11 @@ const server = http.createServer(async (req, res) => {
   // --- 100% On-Chain Delta-Neutral Vault (Cetus CLMM + NAVI Protocol) API ---
   if (pathname === '/api/dn/status' && req.method === 'GET') {
     try {
-      const cfg = getDnVaultConfig();
       const address = reqUrl.searchParams.get('address');
-      const vaultId = reqUrl.searchParams.get('vaultId') || cfg.vaultObjectId;
-      const naviRates = await defaultNaviService.fetchLivePoolRates();
-      if (!vaultId || !cfg.packageId) {
-        sendJson(res, 200, {
-          success: true,
-          deployed: false,
-          mode: 'DELTA_NEUTRAL_NAVI',
-          message: 'blusky_dn_vault is ready for Mainnet deployment (DN_CETUS_VAULT_OBJECT_ID not set yet)',
-          naviRates,
-          cetusPoolId: cfg.cetusPoolId
-        });
-        return;
-      }
-      const snapshot = await dnVaultBuilder.getVaultSnapshot(vaultId);
-      let userPosition = null;
-      if (address && snapshot) {
-        const shares = await dnVaultBuilder.listUserShares(address, vaultId);
-        const totalUserShares = shares.reduce((acc, s) => acc + BigInt(s.shares), 0n);
-        const totalShares = BigInt(snapshot.totalShares || '0');
-        const equityUsd = totalShares > 0n ? (Number(totalUserShares) / Number(totalShares)) * snapshot.navUsd : 0;
-        userPosition = {
-          address,
-          shares: totalUserShares.toString(),
-          shareObjects: shares,
-          equityUsd: Math.round(equityUsd * 10000) / 10000
-        };
-      }
-      sendJson(res, 200, { success: true, deployed: true, snapshot, userPosition, naviRates });
+      const vaultId = reqUrl.searchParams.get('vaultId');
+      const fresh = reqUrl.searchParams.get('fresh') === '1';
+      const data = await getLiveDnStatus(address, vaultId, fresh);
+      sendJson(res, 200, data);
     } catch (err) {
       sendJson(res, 500, { success: false, error: err.message });
     }
@@ -745,6 +806,7 @@ const server = http.createServer(async (req, res) => {
         expectedAction: 'dn_deposit'
       });
       console.log(`✅ [DN Live Deposit] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
+      dnStatusCache.clear();
       sendJson(res, 200, { success: true, result });
     } catch (err) {
       console.error('❌ [DN Deposit Execute Error]', err.message);
@@ -793,6 +855,7 @@ const server = http.createServer(async (req, res) => {
         expectedAction: 'dn_withdraw'
       });
       console.log(`✅ [DN Live Withdraw] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
+      dnStatusCache.clear();
       sendJson(res, 200, { success: true, result });
     } catch (err) {
       console.error('❌ [DN Withdraw Execute Error]', err.message);
@@ -1146,6 +1209,10 @@ server.listen(PORT, () => {
         getLiveState(operatorAddress, v.key).catch(() => {});
       }
     });
+    const dnCfg = getDnVaultConfig();
+    if (dnCfg.vaultObjectId && dnCfg.packageId) {
+      getLiveDnStatus(null, dnCfg.vaultObjectId).catch(() => {});
+    }
   }, 400);
 });
 

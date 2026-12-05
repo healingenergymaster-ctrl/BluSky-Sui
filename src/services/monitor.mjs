@@ -667,44 +667,52 @@ export class PositionMonitor {
         return { mode: 'LIVE', success: true, digest: txRec.digest };
       };
 
-      if (snap.actions.shouldEmergencyDeleverage) {
-        const tx = await this.dnVaultBuilder.buildEmergencyDeleverageTx({
-          callerAddress: ownerAddress,
-          vaultId: dnCfg.vaultObjectId,
-          cetusPoolId: snap.cetusPoolId,
-          deleverageBps: 5000
-        });
-        const res = await executeTx(tx, 'EMERGENCY_DELEVERAGE');
-        actionTaken = `EMERGENCY_DELEVERAGE_${res.mode}`;
-        lastDigest = res.digest;
-      } else if (!snap.paused && snap.hasPosition && dnCfg.operatorCapId) {
-        if (snap.actions.shouldRebalance) {
-          const { tx } = await this.dnVaultBuilder.buildRebalanceRangeTx({
-            operatorAddress: ownerAddress,
+      let lastError = null;
+      try {
+        if (snap.actions.shouldEmergencyDeleverage) {
+          const tx = await this.dnVaultBuilder.buildEmergencyDeleverageTx({
+            callerAddress: ownerAddress,
             vaultId: dnCfg.vaultObjectId,
-            operatorCapId: dnCfg.operatorCapId,
-            cetusPoolId: snap.cetusPoolId
+            cetusPoolId: snap.cetusPoolId,
+            deleverageBps: 5000
           });
-          const res = await executeTx(tx, 'REBALANCE_RANGE');
-          actionTaken = `REBALANCE_${res.mode}`;
+          const res = await executeTx(tx, 'EMERGENCY_DELEVERAGE');
+          actionTaken = `EMERGENCY_DELEVERAGE_${res.mode}`;
           lastDigest = res.digest;
-        } else if (snap.actions.shouldRehedge) {
-          const tx = await this.dnVaultBuilder.buildRehedgeDeltaTx({
-            operatorAddress: ownerAddress,
-            vaultId: dnCfg.vaultObjectId,
-            operatorCapId: dnCfg.operatorCapId,
-            cetusPoolId: snap.cetusPoolId
-          });
-          const res = await executeTx(tx, 'REHEDGE_DELTA');
-          actionTaken = `REHEDGE_${res.mode}`;
-          lastDigest = res.digest;
+        } else if (!snap.paused && snap.hasPosition && dnCfg.operatorCapId) {
+          if (snap.actions.shouldRebalance) {
+            const { tx } = await this.dnVaultBuilder.buildRebalanceRangeTx({
+              operatorAddress: ownerAddress,
+              vaultId: dnCfg.vaultObjectId,
+              operatorCapId: dnCfg.operatorCapId,
+              cetusPoolId: snap.cetusPoolId
+            });
+            const res = await executeTx(tx, 'REBALANCE_RANGE');
+            actionTaken = `REBALANCE_${res.mode}`;
+            lastDigest = res.digest;
+          } else if (snap.actions.shouldRehedge) {
+            const tx = await this.dnVaultBuilder.buildRehedgeDeltaTx({
+              operatorAddress: ownerAddress,
+              vaultId: dnCfg.vaultObjectId,
+              operatorCapId: dnCfg.operatorCapId,
+              cetusPoolId: snap.cetusPoolId
+            });
+            const res = await executeTx(tx, 'REHEDGE_DELTA');
+            actionTaken = `REHEDGE_${res.mode}`;
+            lastDigest = res.digest;
+          }
         }
+      } catch (execErr) {
+        actionTaken = 'KEEPER_ERROR';
+        lastError = execErr.message;
+        console.warn(`⚠️ [DN Vault Keeper Action] ${execErr.message}`);
       }
 
       this.dnVaultStatus = {
         ...snap,
         actionTaken,
         lastDigest,
+        lastError,
         checkedAt: new Date().toISOString()
       };
       return this.dnVaultStatus;

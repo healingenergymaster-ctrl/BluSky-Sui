@@ -971,63 +971,65 @@
           </div>
         </div>
 
-        <!-- Delta-Neutral Hedging Layer Panel -->
+        <!-- 100% On-Chain Delta-Neutral Vault Panel (NAVI Protocol + Cetus 0.05%) -->
         <div class="panel" id="hedgingPanel">
           <div class="panel-header">
-            <div class="panel-title">🛡️ Bluefin Perps Delta-Neutral Hedging</div>
+            <div class="panel-title">🛡️ On-Chain Delta-Neutral Vault (NAVI + Cetus 0.05%)</div>
             <div class="badge" id="hedgeBadge" style="background: rgba(34, 211, 238, 0.15); color: var(--cyan); border: 1px solid rgba(34, 211, 238, 0.3);">
-              ✅ STRICTLY DELTA-NEUTRAL
+              ⏳ SYNCING ON-CHAIN...
             </div>
           </div>
 
           <p id="hedgeDescription" style="font-size: 13px; color: var(--text-muted); margin-bottom: 12px;">
-            Shorting 1x SUI on Bluefin Perps dynamically offsets spot SUI pool holdings, delivering pure fee yields with zero market beta.
+            100% on-chain self-funded delta-neutral vault: supplies USDC collateral to NAVI Protocol and borrows matching SUI to offset Cetus 0.05% CLMM LP spot exposure with zero perp or CEX risk.
           </p>
 
           <div class="hedge-grid">
             <div class="hedge-tile">
-              <div class="hedge-tile-title">Combined Spot SUI Delta (&Delta;<sub>spot</sub>)</div>
-              <div class="hedge-tile-val" id="valSpotDelta" style="color: var(--blue);">+371.65 SUI</div>
-              <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" id="valSpotDeltaUsd">$332.63 USD</div>
+              <div class="hedge-tile-title">Cetus LP Spot SUI (&Delta;<sub>spot</sub>)</div>
+              <div class="hedge-tile-val" id="valSpotDelta" style="color: var(--blue);">-- SUI</div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" id="valSpotDeltaUsd">Loading LP leg...</div>
               <div style="font-size: 10px; color: var(--cyan); margin-top: 2px; display: none;" id="valSpotDeltaBreakdown"></div>
             </div>
             <div class="hedge-tile">
-              <div class="hedge-tile-title">Bluefin Short Size (1x Short)</div>
-              <div class="hedge-tile-val" id="valPerpShort" style="color: var(--cyan);">-371.73 SUI</div>
-              <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" id="valPerpShortUsd">$332.70 USD</div>
+              <div class="hedge-tile-title">NAVI Borrow Hedge (Short SUI)</div>
+              <div class="hedge-tile-val" id="valPerpShort" style="color: var(--cyan);">-- SUI</div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" id="valPerpShortUsd">Loading NAVI debt...</div>
             </div>
             <div class="hedge-tile">
-              <div class="hedge-tile-title">Net Portfolio Delta (&Delta;<sub>net</sub>)</div>
-              <div class="hedge-tile-val" id="valNetDelta" style="color: var(--green);">-0.08 SUI</div>
-              <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" id="valNetDeltaUsd">$-0.07 USD (&Delta; drift: 0.02%)</div>
+              <div class="hedge-tile-title">Net Vault Delta (&Delta;<sub>net</sub>)</div>
+              <div class="hedge-tile-val" id="valNetDelta" style="color: var(--green);">-- SUI</div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" id="valNetDeltaUsd">&Delta; drift: --%</div>
             </div>
             <div class="hedge-tile">
-              <div class="hedge-tile-title">Perp Funding Yield (90d Avg)</div>
-              <div class="hedge-tile-val" id="valFundingRate" style="color: var(--green);">+10.0% APR</div>
-              <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" id="valFundingSub">1h Settled · Paid/Earned by Shorts</div>
+              <div class="hedge-tile-title">NAVI Net Carry APY</div>
+              <div class="hedge-tile-val" id="valFundingRate" style="color: var(--green);">--% APY</div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" id="valFundingSub">USDC Supply vs SUI Borrow</div>
             </div>
           </div>
 
           <div id="hedgeMarginStatus" style="margin-top: 12px; padding: 10px 14px; border-radius: 10px; background: rgba(15, 23, 42, 0.55); border: 1px solid rgba(255, 255, 255, 0.08); font-size: 12px; color: var(--text-muted); display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
-            <span>🛡️ Bluefin Hedge Margin: <strong id="valMarginCapacity" style="color: var(--cyan);">Checking...</strong></span>
-            <span id="valMarginBufferBadge" style="font-size: 11px; color: var(--text-muted);">Buffer: --</span>
+            <span>🏦 Vault NAV &amp; Cap: <strong id="valMarginCapacity" style="color: var(--cyan);">Loading...</strong></span>
+            <span id="valMarginBufferBadge" style="font-size: 11px; color: var(--text-muted);">Health Factor: --</span>
           </div>
 
           <div id="hedgeFillsContainer" style="margin-top: 10px; padding: 10px 14px; border-radius: 10px; background: rgba(0, 0, 0, 0.25); border: 1px solid rgba(255, 255, 255, 0.06); font-size: 11px;">
             <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; flex-wrap: wrap; gap: 6px;">
-              <span style="font-weight: 700; color: var(--cyan);">📈 Recent Bluefin SUI-PERP Hedge Fills</span>
-              <a id="hedgeAccountLink" href="https://suivision.xyz/account/0xda645b2de6938a7160a6ea31419059d9240f3fab038abc41e1a41fc99c660d33" target="_blank" rel="noopener noreferrer" style="color: var(--text-muted); text-decoration: underline; font-family: 'JetBrains Mono', monospace;">Bluefin Hedge Acct ↗</a>
+              <span style="font-weight: 700; color: var(--cyan);">⛓️ Live On-Chain Vault Legs &amp; Active Range</span>
+              <span style="display: inline-flex; gap: 10px; flex-wrap: wrap;">
+                <a id="dnVaultObjectLink" href="https://suivision.xyz/object/0x81034d8241192e0e9747ad4dfa660560b2536877502c16df183c42679b9baf51" target="_blank" rel="noopener noreferrer" style="color: var(--cyan); text-decoration: underline; font-family: 'JetBrains Mono', monospace;">Vault ↗</a>
+                <a id="hedgeAccountLink" href="https://suivision.xyz/account/0x515b7d41ffca852a10c60a26e173a64e24fc646e5c14a4b4547e5cc560aededa" target="_blank" rel="noopener noreferrer" style="color: var(--text-muted); text-decoration: underline; font-family: 'JetBrains Mono', monospace;">NAVI Acct ↗</a>
+                <a id="dnPositionNftLink" href="https://suivision.xyz/object/0xe6a144533f6ec7e014f4814516028d466871ff6b8644531eb7f3219666f840cc" target="_blank" rel="noopener noreferrer" style="color: #34d399; text-decoration: underline; font-family: 'JetBrains Mono', monospace;">Cetus NFT ↗</a>
+              </span>
             </div>
-            <div id="hedgeRecentFillsList" style="display: flex; flex-direction: column; gap: 4px; color: var(--text-muted);">
-              Loading recent SUI-PERP fills...
+            <div id="hedgeRecentFillsList" style="display: flex; flex-direction: column; gap: 5px; color: var(--text-muted);">
+              Loading on-chain NAVI + Cetus legs...
             </div>
           </div>
 
-          <div id="hedgeNotice" style="display: none; margin-top: 16px; padding: 14px; border-radius: 12px; background: rgba(56, 189, 248, 0.15); border: 1px solid rgba(56, 189, 248, 0.3);">
-            <div style="font-weight: 700; color: var(--cyan); margin-bottom: 4px;">⚡ Dynamic Delta Re-Hedge Executed!</div>
-            <div style="font-size: 12px; color: var(--text-main);" id="hedgeNoticeText">
-              Adjusted short position size on Bluefin Perps to restore strict market neutrality.
-            </div>
+          <div id="hedgeNotice" style="display: none; margin-top: 14px; padding: 12px 14px; border-radius: 12px; background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.3);">
+            <div id="hedgeNoticeTitle" style="font-weight: 700; color: var(--cyan); margin-bottom: 4px;">⚡ On-Chain Vault Notice</div>
+            <div style="font-size: 12px; color: var(--text-main);" id="hedgeNoticeText"></div>
           </div>
         </div>
 
@@ -1038,7 +1040,7 @@
             <span style="font-size: 12px; color: var(--text-muted);">Test automated agent responses</span>
           </div>
           <p style="font-size: 13px; color: var(--text-muted);">
-            Trigger simulated price shocks to observe atomic PTB rebalancing and Bluefin dynamic re-hedging live:
+            Trigger simulated price shocks to observe atomic PTB rebalancing and on-chain NAVI delta-neutral hedging live:
           </p>
 
           <div class="controls">
@@ -1119,8 +1121,8 @@
                 <span id="previewDeploymentSplit" style="font-size: 11px; color: var(--text-muted);">CLMM Zap (auto-balanced to active ticks)</span>
               </div>
               <div class="calc-row">
-                <span style="color: var(--text-muted);">Bluefin 1x Hedge Coverage:</span>
-                <span id="previewHedgeCapacity" style="font-size: 11px; color: var(--cyan);">Checking free margin...</span>
+                <span style="color: var(--text-muted);">Hedge Mode:</span>
+                <span id="previewHedgeCapacity" style="font-size: 11px; color: var(--cyan);">Checking vault mode...</span>
               </div>
             </div>
 
@@ -1443,6 +1445,284 @@
     let statusAbortController = null;
     let statusFetchSeq = 0;
     let didPrewarmVaults = false;
+    let dnStatusAbortController = null;
+    let dnStatusFetchSeq = 0;
+    let lastDnStatus = null;
+    let lastDnFetchTs = 0;
+    let lastDnFetchAddr = '';
+
+    async function fetchDnStatus(opts = {}) {
+      const addr = (currentWallet?.address || '').toLowerCase();
+      const now = Date.now();
+      if (!opts.force && lastDnStatus && addr === lastDnFetchAddr && (now - lastDnFetchTs) < 8000) {
+        return;
+      }
+      const seq = ++dnStatusFetchSeq;
+      if (dnStatusAbortController) {
+        try { dnStatusAbortController.abort(); } catch {}
+      }
+      dnStatusAbortController = new AbortController();
+      lastDnFetchTs = now;
+      lastDnFetchAddr = addr;
+
+      try {
+        const params = new URLSearchParams();
+        if (currentWallet?.address) params.set('address', currentWallet.address);
+        if (opts.fresh) params.set('fresh', '1');
+        const qs = params.toString();
+        const url = qs ? `/api/dn/status?${qs}` : '/api/dn/status';
+        const res = await fetch(url, { signal: dnStatusAbortController.signal });
+        const dnData = await res.json();
+        if (seq !== dnStatusFetchSeq) return;
+        lastDnStatus = dnData;
+        updateDnVaultUI(dnData);
+        updateDepositPreview();
+      } catch (err) {
+        if (err?.name === 'AbortError') return;
+        console.error('Error fetching DN vault status:', err);
+      }
+    }
+
+    function updateDnVaultUI(dnData) {
+      const badgeEl = document.getElementById('hedgeBadge');
+      const descEl = document.getElementById('hedgeDescription');
+      const spotEl = document.getElementById('valSpotDelta');
+      const spotSubEl = document.getElementById('valSpotDeltaUsd');
+      const spotBdEl = document.getElementById('valSpotDeltaBreakdown');
+      const shortEl = document.getElementById('valPerpShort');
+      const shortSubEl = document.getElementById('valPerpShortUsd');
+      const netEl = document.getElementById('valNetDelta');
+      const netSubEl = document.getElementById('valNetDeltaUsd');
+      const carryEl = document.getElementById('valFundingRate');
+      const carrySubEl = document.getElementById('valFundingSub');
+      const capEl = document.getElementById('valMarginCapacity');
+      const hfBadgeEl = document.getElementById('valMarginBufferBadge');
+      const marginWrap = document.getElementById('hedgeMarginStatus');
+      const listEl = document.getElementById('hedgeRecentFillsList');
+      const noticeEl = document.getElementById('hedgeNotice');
+      const noticeTitleEl = document.getElementById('hedgeNoticeTitle');
+      const noticeTextEl = document.getElementById('hedgeNoticeText');
+      if (!badgeEl || !spotEl) return;
+
+      if (!dnData || !dnData.deployed || !dnData.snapshot) {
+        badgeEl.style.background = 'rgba(148, 163, 184, 0.16)';
+        badgeEl.style.color = '#94a3b8';
+        badgeEl.style.borderColor = 'rgba(148, 163, 184, 0.3)';
+        badgeEl.textContent = '⏸️ DN VAULT NOT CONFIGURED';
+        if (descEl) descEl.textContent = dnData?.message || 'Waiting for on-chain NAVI + Cetus Delta-Neutral vault configuration.';
+        if (capEl) capEl.textContent = 'Not configured';
+        if (hfBadgeEl) hfBadgeEl.textContent = 'Health Factor: --';
+        if (listEl) listEl.textContent = 'Set DN_VAULT_PACKAGE_ID and DN_CETUS_VAULT_OBJECT_ID to display live on-chain vault legs.';
+        if (noticeEl) noticeEl.style.display = 'none';
+        return;
+      }
+
+      const snap = dnData.snapshot;
+      const legs = snap.legs || {};
+      const delta = snap.delta || {};
+      const health = snap.health || {};
+      const range = snap.rangeMetrics || {};
+      const actions = snap.actions || {};
+      const rates = snap.naviRates || {};
+      const explorerBase = dnData.network === 'testnet' ? 'https://testnet.suivision.xyz' : 'https://suivision.xyz';
+      const shortId = (id) => (id && id.length > 14 ? `${id.slice(0, 6)}...${id.slice(-4)}` : (id || 'N/A'));
+
+      if (descEl) {
+        descEl.textContent = '100% on-chain self-funded delta-neutral vault: supplies USDC collateral to NAVI Protocol and borrows matching SUI to hedge Cetus 0.05% CLMM LP exposure with zero perp/CEX risk.';
+      }
+
+      // Tile 1: Cetus LP Spot SUI
+      const spotSui = Number(delta.spotSui || 0);
+      spotEl.textContent = `+${spotSui.toFixed(2)} SUI`;
+      if (spotSubEl) {
+        spotSubEl.textContent = `$${Number(legs.lpValueUsd || 0).toFixed(2)} LP (${Number(legs.lpUsdc || 0).toFixed(2)} USDC + ${Number(legs.lpSui || 0).toFixed(2)} SUI)`;
+      }
+      if (spotBdEl) {
+        const rangeStatus = range.inRange
+          ? `${Number(range.progressPct || 0).toFixed(1)}% in-range`
+          : (range.isBelow ? 'Out of range (Below)' : 'Out of range (Above)');
+        spotBdEl.textContent = `$${Number(range.priceLower || 0).toFixed(4)}–$${Number(range.priceUpper || 0).toFixed(4)} · ${rangeStatus}`;
+        spotBdEl.style.color = range.inRange ? '#34d399' : '#fbbf24';
+        spotBdEl.style.display = 'block';
+      }
+
+      // Tile 2: NAVI Borrow Hedge (Short SUI)
+      const shortSui = Number(delta.shortSui || 0);
+      if (shortEl) shortEl.textContent = `-${shortSui.toFixed(2)} SUI`;
+      if (shortSubEl) {
+        shortSubEl.textContent = `$${Number(legs.naviDebtUsd || 0).toFixed(2)} Debt · Coll: $${Number(legs.naviUsdcCollateral || 0).toFixed(2)} USDC`;
+      }
+
+      // Tile 3: Net Vault Delta
+      const netSui = Number(delta.netDeltaSui || 0);
+      const netUsd = Number(delta.netDeltaUsd || 0);
+      const driftPct = Number(delta.deltaDriftPct || 0);
+      if (netEl) {
+        netEl.textContent = `${netSui >= 0 ? '+' : ''}${netSui.toFixed(2)} SUI`;
+        netEl.style.color = driftPct <= 5 ? 'var(--green)' : (driftPct <= 20 ? 'var(--amber)' : '#f87171');
+      }
+      if (netSubEl) {
+        const sign = netUsd >= 0 ? '+' : '-';
+        netSubEl.textContent = `${sign}$${Math.abs(netUsd).toFixed(2)} USD (Δ drift: ${driftPct.toFixed(2)}%)`;
+      }
+
+      // Tile 4: NAVI Net Carry APY
+      const netCarry = Number(rates.netCarryApyPct ?? 0);
+      const usdcApy = Number(rates.usdcSupplyApyPct ?? dnData.naviRates?.usdc?.supplyApyPct ?? 0);
+      const suiBorrow = Number(rates.suiBorrowApyPct ?? dnData.naviRates?.sui?.borrowApyPct ?? 0);
+      if (carryEl) {
+        carryEl.textContent = `${netCarry >= 0 ? '+' : ''}${netCarry.toFixed(2)}% APY`;
+        carryEl.style.color = netCarry >= 0 ? 'var(--green)' : 'var(--amber)';
+      }
+      if (carrySubEl) {
+        carrySubEl.textContent = `USDC +${usdcApy.toFixed(1)}% · SUI -${suiBorrow.toFixed(1)}% · +Cetus Fees`;
+      }
+
+      // Strip 1: NAV, Cap & Health Factor
+      const hf = Number(health.healthFactor || 0);
+      const minHf = Number(health.minHealthFactor || 1.5);
+      const emergHf = Number(health.emergencyHfThreshold || 1.25);
+      if (capEl) {
+        capEl.textContent = `$${Number(snap.navUsd || 0).toFixed(2)} NAV ($${Number(snap.navPerShareUsd || 0).toFixed(4)}/sh) · Cap $${Number(snap.maxTvlUsdc || 0).toLocaleString()} · Gross $${Number(snap.grossAssetsUsd || 0).toFixed(2)}`;
+        capEl.style.color = 'var(--cyan)';
+      }
+      if (hfBadgeEl) {
+        const hfStr = hf >= 99 ? '∞' : `${hf.toFixed(2)}x`;
+        hfBadgeEl.textContent = `❤️ Health Factor: ${hfStr} (Min ${minHf.toFixed(2)}x · Emerg ${emergHf.toFixed(2)}x)`;
+        hfBadgeEl.style.color = health.isCritical ? '#f87171' : (hf < minHf ? 'var(--amber)' : 'var(--green)');
+      }
+      if (marginWrap) {
+        marginWrap.style.borderColor = health.isCritical
+          ? 'rgba(239, 68, 68, 0.5)'
+          : (!range.inRange ? 'rgba(245, 158, 11, 0.4)' : 'rgba(255, 255, 255, 0.08)');
+      }
+
+      // Explorer Links
+      const vaultLink = document.getElementById('dnVaultObjectLink');
+      if (vaultLink && snap.vaultId) {
+        vaultLink.href = `${explorerBase}/object/${snap.vaultId}`;
+        vaultLink.textContent = `Vault (${shortId(snap.vaultId)}) ↗`;
+      }
+      const naviLink = document.getElementById('hedgeAccountLink');
+      if (naviLink && snap.naviAccountOwner) {
+        naviLink.href = `${explorerBase}/account/${snap.naviAccountOwner}`;
+        naviLink.textContent = `NAVI Acct (${shortId(snap.naviAccountOwner)}) ↗`;
+      }
+      const nftLink = document.getElementById('dnPositionNftLink');
+      if (nftLink) {
+        if (snap.positionId) {
+          nftLink.href = `${explorerBase}/object/${snap.positionId}`;
+          nftLink.textContent = `Cetus NFT (${shortId(snap.positionId)}) ↗`;
+          nftLink.style.display = 'inline';
+        } else {
+          nftLink.style.display = 'none';
+        }
+      }
+
+      // Strip 2: Live On-Chain Vault Legs & Range Details
+      if (listEl) {
+        const rows = [];
+        const rangePillColor = range.inRange ? '#34d399' : '#fbbf24';
+        const rangePillText = range.inRange
+          ? `● IN RANGE (${Number(range.progressPct || 0).toFixed(1)}%)`
+          : `⚠️ OUT OF RANGE (${range.isBelow ? 'Below' : 'Above'})`;
+        rows.push({
+          left: `<strong>Cetus 0.05% LP:</strong> $${Number(range.priceLower || 0).toFixed(4)} – $${Number(range.priceUpper || 0).toFixed(4)} · Ticks [${snap.lowerTick}, ${snap.upperTick}]`,
+          right: rangePillText,
+          rightColor: rangePillColor
+        });
+
+        const lpWeightPct = Number(rates.lpWeight || 0) * 100;
+        rows.push({
+          left: `<strong>NAVI Position:</strong> +${Number(legs.naviUsdcCollateral || 0).toFixed(2)} USDC Coll / -${Number(legs.naviSuiDebt || 0).toFixed(2)} SUI Debt · LP Weight ${lpWeightPct.toFixed(1)}%`,
+          right: `Rehedges: ${snap.rehedgeCount || 0} · Rebalances: ${snap.rebalanceCount || 0}`,
+          rightColor: 'var(--text-muted)'
+        });
+
+        const uPos = dnData.userPosition;
+        if (uPos && BigInt(uPos.shares || '0') > 0n) {
+          rows.push({
+            left: `<strong style="color: var(--cyan);">My DN Vault Position:</strong> ${Number(uPos.shares).toLocaleString()} DnVaultShares`,
+            right: `~$${Number(uPos.equityUsd || 0).toFixed(2)} USD`,
+            rightColor: '#34d399'
+          });
+        } else {
+          rows.push({
+            left: `<strong>Vault Parameters:</strong> ${Number(snap.totalShares || 0).toLocaleString()} Shares · LTV ${(Number(snap.targetLtvBps || 5000) / 100).toFixed(0)}% · Perf Fee ${(Number(snap.performanceFeeBps || 1000) / 100).toFixed(0)}%`,
+            right: `SUI Spot: $${Number(snap.currentPrice || 0).toFixed(4)}`,
+            rightColor: 'var(--cyan)'
+          });
+        }
+
+        listEl.innerHTML = '';
+        rows.forEach((r) => {
+          const row = document.createElement('div');
+          row.style.cssText = 'display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-family: "JetBrains Mono", monospace; font-size: 11px;';
+          const left = document.createElement('span');
+          left.innerHTML = r.left;
+          const right = document.createElement('span');
+          right.style.color = r.rightColor;
+          right.textContent = r.right;
+          row.appendChild(left);
+          row.appendChild(right);
+          listEl.appendChild(row);
+        });
+      }
+
+      // Status Badge & Notice Banner
+      if (health.isCritical) {
+        badgeEl.style.background = 'rgba(239, 68, 68, 0.18)';
+        badgeEl.style.color = '#f87171';
+        badgeEl.style.borderColor = 'rgba(239, 68, 68, 0.4)';
+        badgeEl.textContent = `🚨 CRITICAL HF (${hf.toFixed(2)}x)`;
+        if (noticeEl && noticeTitleEl && noticeTextEl) {
+          noticeEl.style.display = 'block';
+          noticeEl.style.background = 'rgba(239, 68, 68, 0.14)';
+          noticeEl.style.borderColor = 'rgba(239, 68, 68, 0.4)';
+          noticeTitleEl.style.color = '#f87171';
+          noticeTitleEl.textContent = '🚨 Emergency Deleverage Threshold Reached';
+          noticeTextEl.textContent = `NAVI Health Factor (${hf.toFixed(2)}x) is below ${emergHf.toFixed(2)}x. Permissionless emergency_deleverage is ready to restore safety.`;
+        }
+      } else if (snap.paused) {
+        badgeEl.style.background = 'rgba(245, 158, 11, 0.16)';
+        badgeEl.style.color = '#fbbf24';
+        badgeEl.style.borderColor = 'rgba(245, 158, 11, 0.35)';
+        badgeEl.textContent = '⏸️ PAUSED (Withdrawals Open)';
+        if (noticeEl) noticeEl.style.display = 'none';
+      } else if (!range.inRange || actions.shouldRebalance) {
+        badgeEl.style.background = 'rgba(245, 158, 11, 0.16)';
+        badgeEl.style.color = '#fbbf24';
+        badgeEl.style.borderColor = 'rgba(245, 158, 11, 0.35)';
+        badgeEl.textContent = !range.inRange ? '⚠️ OUT OF RANGE — REBALANCE PENDING' : '⚠️ RANGE DRIFT — REBALANCE PENDING';
+        if (noticeEl && noticeTitleEl && noticeTextEl) {
+          noticeEl.style.display = 'block';
+          noticeEl.style.background = 'rgba(245, 158, 11, 0.12)';
+          noticeEl.style.borderColor = 'rgba(245, 158, 11, 0.35)';
+          noticeTitleEl.style.color = '#fbbf24';
+          noticeTitleEl.textContent = '⚡ Range Rebalance & Delta Re-Hedge Pending';
+          noticeTextEl.textContent = `SUI spot ($${Number(snap.currentPrice || 0).toFixed(4)}) moved outside active Cetus band [$${Number(range.priceLower || 0).toFixed(4)}, $${Number(range.priceUpper || 0).toFixed(4)}] (net delta ${netSui >= 0 ? '+' : ''}${netSui.toFixed(2)} SUI, HF ${hf.toFixed(2)}x safe).`;
+        }
+      } else if (actions.shouldRehedge) {
+        badgeEl.style.background = 'rgba(56, 189, 248, 0.18)';
+        badgeEl.style.color = '#22d3ee';
+        badgeEl.style.borderColor = 'rgba(56, 189, 248, 0.35)';
+        badgeEl.textContent = `⚡ DELTA DRIFT (${driftPct.toFixed(1)}%)`;
+        if (noticeEl && noticeTitleEl && noticeTextEl) {
+          noticeEl.style.display = 'block';
+          noticeEl.style.background = 'rgba(56, 189, 248, 0.14)';
+          noticeEl.style.borderColor = 'rgba(56, 189, 248, 0.3)';
+          noticeTitleEl.style.color = 'var(--cyan)';
+          noticeTitleEl.textContent = '⚡ On-Chain NAVI Re-Hedge Queued';
+          noticeTextEl.textContent = `Net SUI delta drift is ${driftPct.toFixed(2)}% (${netSui >= 0 ? '+' : ''}${netSui.toFixed(2)} SUI). Autonomous keeper adjusts NAVI borrow to restore neutrality.`;
+        }
+      } else {
+        badgeEl.style.background = 'rgba(16, 185, 129, 0.16)';
+        badgeEl.style.color = '#34d399';
+        badgeEl.style.borderColor = 'rgba(16, 185, 129, 0.35)';
+        badgeEl.textContent = '✅ LIVE ON-CHAIN DELTA-NEUTRAL';
+        if (noticeEl) noticeEl.style.display = 'none';
+      }
+    }
 
     function setVaultLoadingState(vaultKeyOrNull) {
       loadingVaultKey = vaultKeyOrNull;
@@ -1537,6 +1817,9 @@
       const targetVault = selectedVaultKey;
       if (opts.showLoading && targetVault) {
         setVaultLoadingState(targetVault);
+      }
+      if (!opts.skipDn) {
+        void fetchDnStatus({ force: Boolean(opts.forceDn) });
       }
 
       try {
@@ -1818,129 +2101,10 @@
         document.getElementById('valRangeAction').textContent = 'HOLDING (Optimal)';
       }
 
-      // Hedging Metrics
+      // Hedging state for CLMM vault deposit preview (On-Chain DN Vault panel is rendered by updateDnVaultUI)
       const isHedgingOn = data.hedging?.enabled !== false;
       currentHedgingEnabled = isHedgingOn;
       currentHedgeCapacity = data.hedging?.hedgeCapacity || data.monitor?.hedging?.hedgeCapacity || null;
-      if (document.getElementById('valMarginCapacity')) {
-        const cap = currentHedgeCapacity;
-        const marginEl = document.getElementById('valMarginCapacity');
-        const bufEl = document.getElementById('valMarginBufferBadge');
-        const statusWrap = document.getElementById('hedgeMarginStatus');
-        if (!isHedgingOn) {
-          marginEl.textContent = 'Disabled (CLMM-Only)';
-          marginEl.style.color = 'var(--text-muted)';
-          if (bufEl) bufEl.textContent = 'No active short margin';
-        } else if (cap) {
-          marginEl.textContent = `$${Number(cap.marginAvailableUsd || 0).toFixed(2)} free (covers ~$${Number(cap.maxHedgeableNewDepositUsd || 0).toFixed(2)} new LP)`;
-          marginEl.style.color = cap.lowMarginWarning ? 'var(--amber)' : 'var(--cyan)';
-          if (bufEl) {
-            bufEl.textContent = cap.lowMarginWarning
-              ? `⚠️ Low Buffer: ${Number(cap.marginBufferPct || 0).toFixed(1)}%`
-              : `Buffer: ${Number(cap.marginBufferPct || 0).toFixed(1)}% · Min Re-hedge: ${cap.minOrderSui || 2} SUI`;
-            bufEl.style.color = cap.lowMarginWarning ? 'var(--amber)' : 'var(--green)';
-          }
-          if (statusWrap) {
-            statusWrap.style.borderColor = cap.lowMarginWarning ? 'rgba(245, 158, 11, 0.45)' : 'rgba(255, 255, 255, 0.08)';
-          }
-        }
-      }
-      document.getElementById('valSpotDelta').textContent = '+' + data.hedging.spotDeltaSui.toFixed(2) + ' SUI';
-      document.getElementById('valSpotDeltaUsd').textContent = '$' + data.hedging.spotDeltaUsd.toFixed(2) + ' USD';
-      const bdEl = document.getElementById('valSpotDeltaBreakdown');
-      if (bdEl) {
-        const breakdown = Array.isArray(data.hedging?.vaultBreakdown) ? data.hedging.vaultBreakdown : [];
-        if (breakdown.length > 1) {
-          bdEl.textContent = breakdown.map((b) => `${(b.label || b.key).split(' ')[0]} ${Number(b.spotSui || 0).toFixed(2)}`).join(' + ') + ' SUI';
-          bdEl.style.display = 'block';
-        } else {
-          bdEl.style.display = 'none';
-        }
-      }
-      document.getElementById('valPerpShort').textContent = isHedgingOn ? '-' + data.hedging.perpShortSizeSui.toFixed(2) + ' SUI' : '0.00 SUI';
-      document.getElementById('valPerpShortUsd').textContent = isHedgingOn ? '$' + data.hedging.perpShortNotionalUsd.toFixed(2) + ' USD' : '$0.00 (OFF)';
-      document.getElementById('valNetDelta').textContent = (data.hedging.netDeltaSui >= 0 ? '+' : '') + data.hedging.netDeltaSui.toFixed(2) + ' SUI';
-      document.getElementById('valNetDeltaUsd').textContent = (data.hedging.netDeltaUsd >= 0 ? '+' : '') + '$' + data.hedging.netDeltaUsd.toFixed(2) + ' USD (Δ drift: ' + data.hedging.deltaDriftPct.toFixed(2) + '%)';
-
-      const acctLink = document.getElementById('hedgeAccountLink');
-      if (acctLink && data.hedging?.accountAddress) {
-        const explorerBase = data.network === 'testnet' ? 'https://testnet.suivision.xyz' : 'https://suivision.xyz';
-        const addr = data.hedging.accountAddress;
-        acctLink.href = `${explorerBase}/account/${addr}`;
-        acctLink.textContent = `Bluefin Acct (${addr.slice(0, 6)}...${addr.slice(-4)}) ↗`;
-      }
-      const fillsEl = document.getElementById('hedgeRecentFillsList');
-      if (fillsEl) {
-        const fills = Array.isArray(data.hedging?.recentFills) ? data.hedging.recentFills : [];
-        if (!isHedgingOn) {
-          fillsEl.textContent = 'Hedging disabled (CLMM-Only mode).';
-        } else if (fills.length === 0) {
-          fillsEl.textContent = 'No recent Bluefin SUI-PERP executions recorded yet.';
-        } else {
-          fillsEl.innerHTML = '';
-          fills.slice(0, 4).forEach((f) => {
-            const row = document.createElement('div');
-            row.style.cssText = 'display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; font-family: "JetBrains Mono", monospace; font-size: 11px;';
-            const isShortAdd = String(f.side).toUpperCase() === 'SHORT';
-            const sideColor = isShortAdd ? 'var(--cyan)' : '#fbbf24';
-            const verb = isShortAdd ? '+SHORT' : 'REDUCE';
-            const timeLabel = f.executedAtIso ? new Date(f.executedAtIso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '';
-            const left = document.createElement('span');
-            left.innerHTML = `<strong style="color: ${sideColor};">${verb} ${Number(f.qtySui || 0).toFixed(2)} SUI</strong> @ $${Number(f.priceUsd || 0).toFixed(4)} ($${Number(f.notionalUsd || 0).toFixed(2)})`;
-            const right = document.createElement('span');
-            right.style.color = 'var(--text-muted)';
-            right.textContent = timeLabel;
-            row.appendChild(left);
-            row.appendChild(right);
-            fillsEl.appendChild(row);
-          });
-        }
-      }
-
-      if (document.getElementById('valFundingRate')) {
-        const fApr = Number(data.hedging.annualizedFundingApr || 0);
-        const vImpact = Number(data.hedging.vaultFundingImpactApr ?? (fApr * 0.5));
-        const winDays = data.hedging.fundingWindowDays || 90;
-        const spot8h = data.hedging.spot8hFundingApr;
-        const fEl = document.getElementById('valFundingRate');
-        fEl.textContent = isHedgingOn
-          ? `${fApr >= 0 ? '+' : ''}${fApr.toFixed(1)}% (${winDays}d Avg)`
-          : 'DISABLED';
-        fEl.style.color = !isHedgingOn ? 'var(--text-muted)' : (fApr >= 0 ? 'var(--green)' : 'var(--amber)');
-        const fSub = document.getElementById('valFundingSub');
-        if (fSub) {
-          const spotNote = spot8h !== undefined && spot8h !== null ? ` · 8h Live: ${spot8h >= 0 ? '+' : ''}${Number(spot8h).toFixed(1)}%` : '';
-          fSub.textContent = !isHedgingOn
-            ? 'Hedging Disabled'
-            : `Vault Impact: ${vImpact >= 0 ? '+' : ''}${vImpact.toFixed(1)}% (50% Hedge)${spotNote}`;
-        }
-      }
-      if (document.getElementById('hedgeDescription')) {
-        document.getElementById('hedgeDescription').textContent = isHedgingOn
-          ? 'Shorting 1x SUI on Bluefin Perps dynamically offsets spot SUI pool holdings, delivering pure fee yields with zero market beta.'
-          : 'Bluefin Perps hedging is turned OFF (HEDGING_ENABLED=false) for CLMM-only Mainnet validation.';
-      }
-
-      const hedgeBadge = document.getElementById('hedgeBadge');
-      const hedgeNotice = document.getElementById('hedgeNotice');
-      if (!isHedgingOn) {
-        hedgeBadge.style.background = 'rgba(148, 163, 184, 0.16)';
-        hedgeBadge.style.color = '#94a3b8';
-        hedgeBadge.style.borderColor = 'rgba(148, 163, 184, 0.3)';
-        hedgeBadge.textContent = '⏸️ CLMM-ONLY (Hedging Off)';
-        hedgeNotice.style.display = 'none';
-      } else if (data.hedging.adjustmentResult) {
-        hedgeBadge.style.background = 'rgba(56, 189, 248, 0.2)';
-        hedgeBadge.style.color = '#22d3ee';
-        hedgeBadge.textContent = '⚡ RE-HEDGED';
-        hedgeNotice.style.display = 'block';
-        document.getElementById('hedgeNoticeText').textContent = data.hedging.adjustmentResult.description;
-      } else {
-        hedgeBadge.style.background = 'rgba(34, 211, 238, 0.15)';
-        hedgeBadge.style.color = '#22d3ee';
-        hedgeBadge.textContent = '✅ STRICTLY DELTA-NEUTRAL';
-        hedgeNotice.style.display = 'none';
-      }
 
       // User Position & Portfolio UI
       updatePortfolioUI(data.userPosition);
@@ -2151,15 +2315,17 @@
       const capEl = document.getElementById('previewHedgeCapacity');
       if (capEl) {
         if (!currentHedgingEnabled) {
-          capEl.textContent = 'CLMM-Only (Hedging Off)';
-          capEl.style.color = 'var(--text-muted)';
+          capEl.textContent = lastDnStatus?.deployed
+            ? 'CLMM-Only (This Vault) · On-Chain NAVI DN Vault Live'
+            : 'CLMM-Only (Unhedged)';
+          capEl.style.color = lastDnStatus?.deployed ? 'var(--cyan)' : 'var(--text-muted)';
         } else if (currentHedgeCapacity) {
           const maxCap = Number(currentHedgeCapacity.maxHedgeableNewDepositUsd || 0);
           if (amount > maxCap && maxCap >= 0) {
             capEl.textContent = `⚠️ Covers up to $${maxCap.toFixed(2)} (excess unhedged until margin top-up)`;
             capEl.style.color = 'var(--amber)';
           } else {
-            capEl.textContent = `✅ Covered (Auto-hedged on Bluefin · up to $${maxCap.toFixed(2)})`;
+            capEl.textContent = `✅ Covered (Auto-hedged · up to $${maxCap.toFixed(2)})`;
             capEl.style.color = 'var(--green)';
           }
         } else {
