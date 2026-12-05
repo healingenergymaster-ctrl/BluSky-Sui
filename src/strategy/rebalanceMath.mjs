@@ -346,19 +346,24 @@ export function computeDynamicClmmApr(
   // Empirical clustering factor on SUI/USDC active ticks
   const effectiveMultiplier = Math.min(15.0, Math.max(1.0, rawMultiplier * 0.103));
 
-  // Full-range pool annual yield: (24h Volume * feeRate * 365) / Pool Liquidity
-  const fullRangeYield = (volume24hUsd * feeRate * 365) / Math.max(poolLiquidityUsd, 1);
-  
-  // Concentrated APR in active band
-  const grossApr = Math.round(fullRangeYield * effectiveMultiplier * 1000) / 10;
+  // Deduct DEX protocol fee cut (default 20% on Cetus/Turbos -> LPs earn 80% of pool swap fees)
+  const dexCut = Math.min(0.99, Math.max(0, Number(options?.dexProtocolFeeCut ?? 0.20)));
+  const lpFeeRate = feeRate * (1 - dexCut);
+
+  // Full-range pool annual LP yield: (24h Volume * lpFeeRate * 365) / Pool Liquidity
+  const fullRangeYield = (volume24hUsd * lpFeeRate * 365) / Math.max(poolLiquidityUsd, 1);
+
+  // Concentrated APR in active band (uncapped)
+  const grossApr = Math.max(0, Math.round(fullRangeYield * effectiveMultiplier * 1000) / 10);
 
   return {
-    grossApr: Math.min(500.0, Math.max(0, grossApr)),
+    grossApr,
     volume24hUsd: Math.round(volume24hUsd),
     poolLiquidityUsd: Math.round(poolLiquidityUsd),
     feeRatePct: Math.round(feeRate * 10000) / 100,
+    dexProtocolFeeCutPct: Math.round(dexCut * 1000) / 10,
     concentrationMultiplier: Math.round(effectiveMultiplier * 10) / 10,
-    dailyFeeRevenueUsd: Math.round(volume24hUsd * feeRate * 100) / 100,
+    dailyFeeRevenueUsd: Math.round(volume24hUsd * lpFeeRate * 100) / 100,
     inRange: true
   };
 }
@@ -389,6 +394,7 @@ export function computeUsdPerLiquidityUnit(spotPrice, lowerPrice, upperPrice, de
 export function computeActiveTickClmmApr({
   volume24hUsd = 0,
   feeRate = 0.0005,
+  dexProtocolFeeCut = 0.20,
   poolActiveLiquidity = 0,
   spotPrice = 0,
   lowerPrice = 0,
@@ -398,6 +404,8 @@ export function computeActiveTickClmmApr({
   inRange = true,
   fallbackLiquidityUsd = 845000
 } = {}) {
+  const dexCut = Math.min(0.99, Math.max(0, Number(dexProtocolFeeCut ?? 0.20)));
+
   if (!inRange) {
     return {
       grossApr: 0.0,
@@ -407,6 +415,7 @@ export function computeActiveTickClmmApr({
       volume24hUsd: Math.round(volume24hUsd),
       poolLiquidityUsd: Math.round(fallbackLiquidityUsd),
       feeRatePct: Math.round(feeRate * 10000) / 100,
+      dexProtocolFeeCutPct: Math.round(dexCut * 1000) / 10,
       concentrationMultiplier: 0,
       dailyFeeRevenueUsd: 0,
       dailyRewardRevenueUsd: 0,
@@ -427,10 +436,11 @@ export function computeActiveTickClmmApr({
   const activePoolUsdInBand = (activeL > 0 && usdPerL > 0) ? (activeL * usdPerL) : 0;
 
   if (activePoolUsdInBand > 0) {
-    const dailyFeeRevenueUsd = volume24hUsd * feeRate;
+    // Deduct DEX protocol fee cut (default 20% on Cetus/Turbos -> LPs accrue 80% of swap fees)
+    const dailyFeeRevenueUsd = volume24hUsd * feeRate * (1 - dexCut);
     const feeApr = Math.round(((dailyFeeRevenueUsd / activePoolUsdInBand) * 365 * 100) * 10) / 10;
     const rewardApr = Math.round(((dailyRewardRevenueUsd / activePoolUsdInBand) * 365 * 100) * 10) / 10;
-    const grossApr = Math.min(999.9, Math.max(0, Math.round((feeApr + rewardApr) * 10) / 10));
+    const grossApr = Math.max(0, Math.round((feeApr + rewardApr) * 10) / 10);
     const rawRatio = fallbackLiquidityUsd > 0 ? (fallbackLiquidityUsd / activePoolUsdInBand) : 1.0;
 
     return {
@@ -441,6 +451,7 @@ export function computeActiveTickClmmApr({
       volume24hUsd: Math.round(volume24hUsd),
       poolLiquidityUsd: Math.round(fallbackLiquidityUsd),
       feeRatePct: Math.round(feeRate * 10000) / 100,
+      dexProtocolFeeCutPct: Math.round(dexCut * 1000) / 10,
       concentrationMultiplier: Math.min(25.0, Math.max(0.1, Math.round(rawRatio * 10) / 10)),
       dailyFeeRevenueUsd: Math.round(dailyFeeRevenueUsd * 100) / 100,
       dailyRewardRevenueUsd: Math.round(dailyRewardRevenueUsd * 100) / 100,
@@ -455,7 +466,7 @@ export function computeActiveTickClmmApr({
     bandWidthPct,
     feeRate,
     inRange,
-    { lowerPrice: resolvedLow, upperPrice: resolvedHigh }
+    { lowerPrice: resolvedLow, upperPrice: resolvedHigh, dexProtocolFeeCut: dexCut }
   );
   return {
     ...fallback,
