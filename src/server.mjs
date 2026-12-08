@@ -53,8 +53,92 @@ const STATUS_FRESH_TTL_MS = 12_000;
 const STATUS_STALE_TTL_MS = 90_000;
 const dnStatusCache = new Map();
 const dnStatusInflight = new Map();
+const dnCostBasisCache = new Map();
 const DN_STATUS_FRESH_TTL_MS = 15_000;
 const DN_STATUS_STALE_TTL_MS = 90_000;
+const DN_COST_BASIS_TTL_MS = 60_000;
+
+async function fetchDnUserCostBasisUsd(userAddress, vaultId, packageId, userSharesNum) {
+  if (!userAddress || !vaultId || !packageId || !(userSharesNum > 0)) return null;
+  const cacheKey = `${vaultId.toLowerCase()}:${userAddress.toLowerCase()}`;
+  const cached = dnCostBasisCache.get(cacheKey);
+  if (cached && Date.now() - cached.ts < DN_COST_BASIS_TTL_MS) {
+    return cached.value;
+  }
+  try {
+    const depType = `${packageId}::dn_cetus::DnDepositEvent`;
+    const wdType = `${packageId}::dn_cetus::DnWithdrawEvent`;
+    const query = `
+      query($user: SuiAddress!, $depType: String!, $wdType: String!) {
+        deposits: events(filter: { sender: $user, type: $depType }, last: 50) {
+          nodes { timestamp contents { json } }
+        }
+        withdraws: events(filter: { sender: $user, type: $wdType }, last: 50) {
+          nodes { timestamp contents { json } }
+        }
+      }
+    `;
+    const res = await fetch(SUI_CONFIG.graphqlUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query, variables: { user: userAddress, depType, wdType } }),
+      signal: AbortSignal.timeout(5000)
+    });
+    const json = await res.json();
+    const targetVaultLc = vaultId.toLowerCase();
+    const targetUserLc = userAddress.toLowerCase();
+
+    const timeline = [];
+    for (const n of (json?.data?.deposits?.nodes || [])) {
+      const j = n?.contents?.json;
+      if (!j) continue;
+      if (j.vault_id && String(j.vault_id).toLowerCase() !== targetVaultLc) continue;
+      if (j.depositor && String(j.depositor).toLowerCase() !== targetUserLc) continue;
+      timeline.push({ kind: 'deposit', ts: new Date(n.timestamp || 0).getTime(), j });
+    }
+    for (const n of (json?.data?.withdraws?.nodes || [])) {
+      const j = n?.contents?.json;
+      if (!j) continue;
+      if (j.vault_id && String(j.vault_id).toLowerCase() !== targetVaultLc) continue;
+      if (j.withdrawer && String(j.withdrawer).toLowerCase() !== targetUserLc) continue;
+      timeline.push({ kind: 'withdraw', ts: new Date(n.timestamp || 0).getTime(), j });
+    }
+    timeline.sort((a, b) => a.ts - b.ts);
+
+    let costBasisUsd = 0;
+    let trackedShares = 0;
+    for (const item of timeline) {
+      if (item.kind === 'deposit') {
+        const depUsd = Number(item.j.deposit_quote_raw || 0) / 1e6;
+        const minted = Number(item.j.shares_minted || 0);
+        if (depUsd > 0 && minted > 0) {
+          costBasisUsd += depUsd;
+          trackedShares += minted;
+        }
+      } else {
+        const burned = Number(item.j.shares_burned || 0);
+        if (burned > 0 && trackedShares > 0) {
+          const burnFrac = Math.min(1, burned / trackedShares);
+          costBasisUsd = Math.max(0, costBasisUsd * (1 - burnFrac));
+          trackedShares = Math.max(0, trackedShares - burned);
+        }
+      }
+    }
+
+    const value = (trackedShares > 0 && costBasisUsd > 0)
+      ? (Math.abs(trackedShares - userSharesNum) / userSharesNum <= 0.1
+          ? costBasisUsd
+          : costBasisUsd * (userSharesNum / trackedShares))
+      : null;
+
+    if (value !== null) {
+      dnCostBasisCache.set(cacheKey, { value, ts: Date.now() });
+    }
+    return value;
+  } catch {
+    return null;
+  }
+}
 
 async function getLiveDnStatus(address = null, requestedVaultId = null, forceFresh = false) {
   const cfg = getDnVaultConfig();
@@ -272,8 +356,11 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
     const userSharesNum = uPos ? Number(uPos.shares || '0') : 0;
     const equityUsd = uPos ? Number(uPos.equityUsd || 0) : 0;
     const hasPos = userSharesNum > 0;
-    const parDepositUsd = userSharesNum / 1e6;
-    const pnlUsd = hasPos ? Math.round((equityUsd - parDepositUsd) * 10000) / 10000 : 0;
+    const liveCostBasisUsd = hasPos
+      ? await fetchDnUserCostBasisUsd(userAddress, snap.vaultId, snap.packageId, userSharesNum)
+      : null;
+    const initialDepositUsd = hasPos ? (liveCostBasisUsd !== null ? liveCostBasisUsd : equityUsd) : 0;
+    const pnlUsd = hasPos ? Math.round((equityUsd - initialDepositUsd) * 10000) / 10000 : 0;
     userPosition = {
       address: userAddress,
       hasPosition: hasPos,
@@ -281,9 +368,10 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
       shareObjects: uPos?.shareObjects || [],
       shareOfPoolPct: totalSharesNum > 0 ? Math.round((userSharesNum / totalSharesNum) * 10000) / 100 : 0,
       currentValuationUsd: Math.round(equityUsd * 10000) / 10000,
-      initialDepositUsd: Math.round(parDepositUsd * 10000) / 10000,
-      accruedYieldUsd: pnlUsd,
+      initialDepositUsd: Math.round(initialDepositUsd * 10000) / 10000,
+      accruedYieldUsd: Math.round(pnlUsd * 100) / 100,
       accruedYieldExactUsd: pnlUsd,
+      hasCostBasis: liveCostBasisUsd !== null,
       unclaimedFeeShareUsd: 0
     };
   }
@@ -1154,7 +1242,7 @@ const server = http.createServer(async (req, res) => {
       });
       const depEvt = result.events?.find((e) => e.type?.includes('::dn_cetus::DnDepositEvent'))?.json;
       const displayAddr = userAddress.length > 10 ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : userAddress;
-      const amtUsd = depEvt?.quote_deposited !== undefined ? Number(depEvt.quote_deposited) / 1e6 : (result.summary?.depositUsdc || 0);
+      const amtUsd = depEvt?.deposit_quote_raw !== undefined ? Number(depEvt.deposit_quote_raw) / 1e6 : (result.summary?.depositUsdc || 0);
       const sharesMinted = depEvt?.shares_minted || result.summary?.estSharesOut || 0;
       vaultApi.historicalEvents.unshift({
         id: result.digest || `dn_dep_${Date.now()}`,
@@ -1168,6 +1256,7 @@ const server = http.createServer(async (req, res) => {
       });
       console.log(`✅ [DN Live Deposit] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
       dnStatusCache.clear();
+      dnCostBasisCache.clear();
       statusCache.clear();
       sendJson(res, 200, { success: true, result });
     } catch (err) {
@@ -1218,7 +1307,7 @@ const server = http.createServer(async (req, res) => {
       });
       const wdEvt = result.events?.find((e) => e.type?.includes('::dn_cetus::DnWithdrawEvent'))?.json;
       const displayAddr = userAddress.length > 10 ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : userAddress;
-      const usdcOut = wdEvt?.quote_returned !== undefined ? Number(wdEvt.quote_returned) / 1e6 : (result.summary?.estUsdcOut || 0);
+      const usdcOut = wdEvt?.usdc_returned_raw !== undefined ? Number(wdEvt.usdc_returned_raw) / 1e6 : (result.summary?.estUsdcOut || 0);
       const sharesBurned = wdEvt?.shares_burned || result.summary?.sharesBurned || 0;
       vaultApi.historicalEvents.unshift({
         id: result.digest || `dn_wd_${Date.now()}`,
@@ -1232,6 +1321,7 @@ const server = http.createServer(async (req, res) => {
       });
       console.log(`✅ [DN Live Withdraw] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
       dnStatusCache.clear();
+      dnCostBasisCache.clear();
       statusCache.clear();
       sendJson(res, 200, { success: true, result });
     } catch (err) {
