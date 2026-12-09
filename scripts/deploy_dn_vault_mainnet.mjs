@@ -7,6 +7,11 @@
 //   node scripts/deploy_dn_vault_mainnet.mjs --upgrade [--dry-run]           # Upgrade existing package via UpgradeCap
 //   node scripts/deploy_dn_vault_mainnet.mjs --migrate [--dry-run]           # Migrate vault version via AdminCap
 //   node scripts/deploy_dn_vault_mainnet.mjs --rebalance [--dry-run]         # Collect Cetus rewards & rebalance range
+//   node scripts/deploy_dn_vault_mainnet.mjs --rehedge [--dry-run]           # Force delta re-hedge via OperatorCap
+//   node scripts/deploy_dn_vault_mainnet.mjs --harvest [--dry-run]           # Harvest Cetus fees & supply to NAVI
+//   node scripts/deploy_dn_vault_mainnet.mjs --set-max-tvl 2500 [--dry-run]  # Update TVL cap via AdminCap
+//   node scripts/deploy_dn_vault_mainnet.mjs --pause|--unpause [--dry-run]   # Toggle deposit pause via AdminCap
+//   node scripts/deploy_dn_vault_mainnet.mjs --claim-fees [--dry-run]        # Claim accrued protocol fees via AdminCap
 //   node scripts/deploy_dn_vault_mainnet.mjs --create-vault --max-tvl 500    # Create DnCetusVault ($500 cap)
 //   node scripts/deploy_dn_vault_mainnet.mjs --seed 15                       # Open initial ±10% range with $15 USDC
 
@@ -536,14 +541,136 @@ async function runSeedVault({ dryRun, sender, keypair, grpcClient, cetusService,
   return { digest: txRec.digest };
 }
 
+async function simulateAndMaybeExecute({ tx, label, gasBudget = 150_000_000, dryRun, keypair, grpcClient }) {
+  tx.setGasBudget(gasBudget);
+  const txBytes = await tx.build({ client: grpcClient });
+  const sim = await grpcClient.simulateTransaction({ transaction: txBytes, include: { effects: true, events: true } });
+  const simRes = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
+  if (!simRes?.status?.success) {
+    throw new Error(`${label} simulation failed: ${JSON.stringify(simRes?.status?.error)}`);
+  }
+  console.log(`✅ ${label} dry-run PASSED!`);
+  if (dryRun) return { digest: null, dryRun: true, events: simRes.events || [] };
+
+  const sig = await keypair.signTransaction(txBytes);
+  const execRes = await grpcClient.executeTransaction({
+    transaction: txBytes,
+    signatures: [sig.signature],
+    include: { effects: true, events: true }
+  });
+  const txRec = execRes.$kind === 'Transaction' ? execRes.Transaction : execRes.FailedTransaction;
+  if (!txRec?.status?.success) {
+    throw new Error(`${label} execution failed: ${JSON.stringify(txRec?.status?.error)}`);
+  }
+  await grpcClient.waitForTransaction({ digest: txRec.digest });
+  console.log(`🚀 ${label} confirmed on Mainnet! Digest: ${txRec.digest}`);
+  return { digest: txRec.digest, dryRun: false, events: txRec.events || [] };
+}
+
+async function runRehedge({ dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = getDnVaultConfig();
+  if (!cfg.vaultObjectId || !cfg.operatorCapId || !cfg.callPackageId) {
+    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_OPERATOR_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+  }
+  console.log(`⚖️ Building atomic rehedge_delta for ${cfg.vaultObjectId}...`);
+  const tx = await builder.buildRehedgeDeltaTx({
+    operatorAddress: sender,
+    vaultId: cfg.vaultObjectId,
+    operatorCapId: cfg.operatorCapId,
+    cetusPoolId: cfg.cetusPoolId,
+    packageId: cfg.packageId,
+    callPackageId: cfg.callPackageId,
+    includePythVaa: hasFlag('--pyth-vaa')
+  });
+  return simulateAndMaybeExecute({ tx, label: 'rehedge_delta', gasBudget: 150_000_000, dryRun, keypair, grpcClient });
+}
+
+async function runHarvest({ dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = getDnVaultConfig();
+  if (!cfg.vaultObjectId || !cfg.callPackageId) {
+    throw new Error('DN_CETUS_VAULT_OBJECT_ID and DN_VAULT_CALL_PACKAGE_ID must be set');
+  }
+  console.log(`🌾 Building permissionless harvest_and_supply_fees for ${cfg.vaultObjectId}...`);
+  const tx = builder.buildHarvestFeesTx({
+    callerAddress: sender,
+    vaultId: cfg.vaultObjectId,
+    cetusPoolId: cfg.cetusPoolId,
+    packageId: cfg.packageId,
+    callPackageId: cfg.callPackageId
+  });
+  return simulateAndMaybeExecute({ tx, label: 'harvest_and_supply_fees', gasBudget: 100_000_000, dryRun, keypair, grpcClient });
+}
+
+async function runSetMaxTvl({ dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = getDnVaultConfig();
+  if (!cfg.vaultObjectId || !cfg.adminCapId || !cfg.callPackageId) {
+    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_ADMIN_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+  }
+  const newCap = Number(getArgValue('--set-max-tvl', '0'));
+  if (!Number.isFinite(newCap) || newCap <= 0) {
+    throw new Error('Provide a positive USDC cap, e.g. --set-max-tvl 2500');
+  }
+  console.log(`🏛️ Setting max_tvl_quote on ${cfg.vaultObjectId} to $${newCap} USDC...`);
+  const tx = builder.buildSetMaxTvlTx({
+    adminAddress: sender,
+    vaultId: cfg.vaultObjectId,
+    adminCapId: cfg.adminCapId,
+    maxTvlUsdc: newCap,
+    packageId: cfg.packageId,
+    callPackageId: cfg.callPackageId
+  });
+  return simulateAndMaybeExecute({ tx, label: `set_max_tvl_quote($${newCap})`, gasBudget: 50_000_000, dryRun, keypair, grpcClient });
+}
+
+async function runSetPaused({ paused, dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = getDnVaultConfig();
+  if (!cfg.vaultObjectId || !cfg.adminCapId || !cfg.callPackageId) {
+    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_ADMIN_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+  }
+  console.log(`⏸️ Setting paused=${paused} on ${cfg.vaultObjectId} (withdrawals always stay open)...`);
+  const tx = builder.buildSetPausedTx({
+    adminAddress: sender,
+    vaultId: cfg.vaultObjectId,
+    adminCapId: cfg.adminCapId,
+    paused,
+    packageId: cfg.packageId,
+    callPackageId: cfg.callPackageId
+  });
+  return simulateAndMaybeExecute({ tx, label: `set_paused(${paused})`, gasBudget: 50_000_000, dryRun, keypair, grpcClient });
+}
+
+async function runClaimFees({ dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = getDnVaultConfig();
+  if (!cfg.vaultObjectId || !cfg.adminCapId || !cfg.callPackageId) {
+    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_ADMIN_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+  }
+  console.log(`💰 Claiming accrued protocol fees on ${cfg.vaultObjectId} to fee_treasury...`);
+  const tx = builder.buildClaimProtocolFeesTx({
+    adminAddress: sender,
+    vaultId: cfg.vaultObjectId,
+    adminCapId: cfg.adminCapId,
+    packageId: cfg.packageId,
+    callPackageId: cfg.callPackageId
+  });
+  return simulateAndMaybeExecute({ tx, label: 'claim_protocol_fees', gasBudget: 50_000_000, dryRun, keypair, grpcClient });
+}
+
 async function main() {
   const doPublish = hasFlag('--publish');
   const doUpgrade = hasFlag('--upgrade');
   const doMigrate = hasFlag('--migrate');
   const doRebalance = hasFlag('--rebalance');
+  const doRehedge = hasFlag('--rehedge');
+  const doHarvest = hasFlag('--harvest');
+  const doSetMaxTvl = hasFlag('--set-max-tvl');
+  const doPause = hasFlag('--pause');
+  const doUnpause = hasFlag('--unpause');
+  const doClaimFees = hasFlag('--claim-fees');
   const doCreate = hasFlag('--create-vault');
   const doSeed = hasFlag('--seed');
-  const dryRun = hasFlag('--dry-run') || (!doPublish && !doUpgrade && !doMigrate && !doRebalance && !doCreate && !doSeed);
+  if (doPause && doUnpause) throw new Error('Cannot pass both --pause and --unpause');
+  const anyAction = doPublish || doUpgrade || doMigrate || doRebalance || doRehedge || doHarvest || doSetMaxTvl || doPause || doUnpause || doClaimFees || doCreate || doSeed;
+  const dryRun = hasFlag('--dry-run') || !anyAction;
 
   const wallet = new WalletManager(process.env.SUI_PRIVATE_KEY);
   const sender = wallet.isConfigured()
@@ -559,7 +686,7 @@ async function main() {
 
   if (doUpgrade) {
     await runUpgrade({ dryRun, sender, keypair, grpcClient });
-  } else if (doPublish || (dryRun && !doMigrate && !doRebalance && !doCreate && !doSeed)) {
+  } else if (doPublish || (dryRun && !anyAction)) {
     await runPublish({ dryRun, sender, keypair, grpcClient });
   }
   if (doMigrate) {
@@ -567,6 +694,24 @@ async function main() {
   }
   if (doRebalance) {
     await runRebalance({ dryRun, sender, keypair, grpcClient, builder });
+  }
+  if (doRehedge) {
+    await runRehedge({ dryRun, sender, keypair, grpcClient, builder });
+  }
+  if (doHarvest) {
+    await runHarvest({ dryRun, sender, keypair, grpcClient, builder });
+  }
+  if (doSetMaxTvl) {
+    await runSetMaxTvl({ dryRun, sender, keypair, grpcClient, builder });
+  }
+  if (doPause) {
+    await runSetPaused({ paused: true, dryRun, sender, keypair, grpcClient, builder });
+  }
+  if (doUnpause) {
+    await runSetPaused({ paused: false, dryRun, sender, keypair, grpcClient, builder });
+  }
+  if (doClaimFees) {
+    await runClaimFees({ dryRun, sender, keypair, grpcClient, builder });
   }
   if (doCreate) {
     await runCreateVault({ dryRun, sender, keypair, grpcClient, builder });

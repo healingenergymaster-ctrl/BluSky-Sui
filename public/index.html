@@ -1658,6 +1658,17 @@
           });
         }
 
+        const rc = snap.rehedgeConfig || {};
+        const opGas = dnData.operatorGas;
+        const gasText = opGas && Number.isFinite(opGas.suiBalance)
+          ? `${opGas.isLowGas ? '⚠️ Low Gas: ' : '⛽ Keeper Gas: '}${Number(opGas.suiBalance).toFixed(2)} SUI`
+          : (dnData.keeper?.actionTaken ? `Keeper: ${dnData.keeper.actionTaken}` : 'Keeper Active');
+        rows.push({
+          left: `<strong>Keeper Policy:</strong> Re-hedge &ge;${Number(rc.driftPct || 8).toFixed(0)}% &amp; &ge;${Number(rc.minSui || 1.5).toFixed(1)} SUI (${Number(rc.cooldownMinutes || 15)}m cd) · Urgent &ge;${Number(rc.urgentDriftPct || 15).toFixed(0)}%`,
+          right: gasText,
+          rightColor: opGas?.isLowGas ? '#fbbf24' : 'var(--text-muted)'
+        });
+
         listEl.innerHTML = '';
         rows.forEach((r) => {
           const row = document.createElement('div');
@@ -1724,7 +1735,16 @@
         badgeEl.style.color = '#34d399';
         badgeEl.style.borderColor = 'rgba(16, 185, 129, 0.35)';
         badgeEl.textContent = '✅ LIVE ON-CHAIN DELTA-NEUTRAL';
-        if (noticeEl) noticeEl.style.display = 'none';
+        if (dnData.operatorGas?.isLowGas && noticeEl && noticeTitleEl && noticeTextEl) {
+          noticeEl.style.display = 'block';
+          noticeEl.style.background = 'rgba(245, 158, 11, 0.14)';
+          noticeEl.style.borderColor = 'rgba(245, 158, 11, 0.4)';
+          noticeTitleEl.style.color = '#fbbf24';
+          noticeTitleEl.textContent = '⛽ Operator Keeper Gas Low';
+          noticeTextEl.textContent = `Keeper wallet has ${Number(dnData.operatorGas.suiBalance || 0).toFixed(2)} SUI (below ${Number(dnData.operatorGas.thresholdSui || 2).toFixed(1)} SUI alert threshold). Top up SUI to keep autonomous re-hedging & fee harvesting uninterrupted.`;
+        } else if (noticeEl) {
+          noticeEl.style.display = 'none';
+        }
       }
     }
 

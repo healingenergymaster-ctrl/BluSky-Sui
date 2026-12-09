@@ -59,7 +59,16 @@ export const SUI_CONFIG = {
     cetusAdminCap: process.env.DN_CETUS_VAULT_ADMIN_CAP || '',
     cetusOperatorCap: process.env.DN_CETUS_VAULT_OPERATOR_CAP || '',
     cetusPoolId: process.env.DN_CETUS_POOL_ID || '0x51e883ba7c0b566a26cbc8a94cd33eb0abd418a77cc1e60ad22fd9b1f29cd2ab',
-    upgradeCap: process.env.DN_VAULT_UPGRADE_CAP || ''
+    upgradeCap: process.env.DN_VAULT_UPGRADE_CAP || '',
+    // Keeper tuning: reduce gas burn & micro-churn while keeping urgent drift/HF instant
+    rehedgeDriftPct: Number(process.env.DN_REHEDGE_DRIFT_PCT || 8.0),
+    rehedgeMinSui: Number(process.env.DN_REHEDGE_MIN_SUI || 1.5),
+    rehedgeUrgentDriftPct: Number(process.env.DN_REHEDGE_URGENT_DRIFT_PCT || 15.0),
+    rehedgeUrgentHf: Number(process.env.DN_REHEDGE_URGENT_HF || 1.6),
+    rehedgeCooldownMinutes: Number(process.env.DN_REHEDGE_COOLDOWN_MINUTES || 15),
+    harvestIntervalHours: Number(process.env.DN_HARVEST_INTERVAL_HOURS || 6),
+    harvestMinFeeUsd: Number(process.env.DN_HARVEST_MIN_FEE_USD || 0.25),
+    operatorLowGasSui: Number(process.env.OPERATOR_LOW_GAS_SUI || 2.0)
   },
 
   defaultVaultKey: process.env.DEFAULT_VAULT_KEY || (process.env.CETUS005_VAULT_OBJECT_ID ? 'cetus005' : (process.env.TURBOS005_VAULT_OBJECT_ID ? 'turbos005' : 'cetus005')),

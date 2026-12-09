@@ -197,12 +197,28 @@ export class DnVaultPtbBuilder {
     const targetLtvBps = Number(core.target_ltv_bps || 5000);
     const maxTvlUsdc = Number(core.max_tvl_quote || 0) / 1e6;
 
+    const dnCfgTuning = SUI_CONFIG.dnVault || {};
+    const rehedgeDriftPct = Number(dnCfgTuning.rehedgeDriftPct || 8.0);
+    const rehedgeMinSui = Number(dnCfgTuning.rehedgeMinSui || 1.5);
+    const rehedgeUrgentDriftPct = Number(dnCfgTuning.rehedgeUrgentDriftPct || 15.0);
+    const rehedgeUrgentHf = Number(dnCfgTuning.rehedgeUrgentHf || 1.6);
+    const rehedgeCooldownMinutes = Number(dnCfgTuning.rehedgeCooldownMinutes || 15);
+
     const shouldEmergencyDeleverage = Number.isFinite(naviPos.healthFactor) && naviPos.healthFactor < emergencyHf;
     const shouldRebalance = Boolean(rangeMetrics?.isDriftTriggered);
+    const isUrgentRehedge = !shouldEmergencyDeleverage
+      && hasPosition
+      && Math.abs(netDeltaSui) >= 0.5
+      && (
+        deltaDriftPct >= rehedgeUrgentDriftPct
+        || (Number.isFinite(naviPos.healthFactor) && naviPos.healthFactor < rehedgeUrgentHf)
+      );
     const shouldRehedge = !shouldEmergencyDeleverage
       && hasPosition
-      && (deltaDriftPct >= (SUI_CONFIG.hedging.deltaDriftTolerancePct || 5.0))
-      && Math.abs(netDeltaSui) >= 0.5;
+      && (
+        isUrgentRehedge
+        || (deltaDriftPct >= rehedgeDriftPct && Math.abs(netDeltaSui) >= rehedgeMinSui)
+      );
 
     // Effective yield weights across NAV
     const collWeight = navUsd > 0 ? naviPos.usdcCollateral / navUsd : 0.6667;
@@ -271,7 +287,15 @@ export class DnVaultPtbBuilder {
       actions: {
         shouldEmergencyDeleverage,
         shouldRebalance,
-        shouldRehedge
+        shouldRehedge,
+        isUrgentRehedge
+      },
+      rehedgeConfig: {
+        driftPct: rehedgeDriftPct,
+        minSui: rehedgeMinSui,
+        urgentDriftPct: rehedgeUrgentDriftPct,
+        urgentHf: rehedgeUrgentHf,
+        cooldownMinutes: rehedgeCooldownMinutes
       },
       pool
     };
@@ -766,6 +790,86 @@ export class DnVaultPtbBuilder {
         tx.object(p.navi.incentiveV2Id),
         tx.object(p.navi.incentiveV3Id),
         tx.object('0x6')
+      ]
+    });
+    return tx;
+  }
+
+  /**
+   * Builds Admin PTB for `dn_cetus::set_max_tvl_quote<USDC, SUI>`.
+   */
+  buildSetMaxTvlTx({
+    adminAddress,
+    vaultId = getDnVaultConfig().vaultObjectId,
+    adminCapId = getDnVaultConfig().adminCapId,
+    maxTvlUsdc,
+    packageId,
+    callPackageId
+  }) {
+    const capNum = Number(maxTvlUsdc);
+    if (!Number.isFinite(capNum) || capNum <= 0) {
+      throw new Error('maxTvlUsdc must be a positive number');
+    }
+    const p = this._resolvePackages({ packageId, callPackageId });
+    const tx = new Transaction();
+    tx.setSender(adminAddress);
+    tx.moveCall({
+      target: `${p.callPackageId}::dn_cetus::set_max_tvl_quote`,
+      typeArguments: [p.quoteCoinType, p.baseCoinType],
+      arguments: [
+        tx.object(vaultId),
+        tx.object(adminCapId),
+        tx.pure.u64(BigInt(Math.round(capNum * 1e6)))
+      ]
+    });
+    return tx;
+  }
+
+  /**
+   * Builds Admin PTB for `dn_cetus::set_paused<USDC, SUI>`.
+   */
+  buildSetPausedTx({
+    adminAddress,
+    vaultId = getDnVaultConfig().vaultObjectId,
+    adminCapId = getDnVaultConfig().adminCapId,
+    paused,
+    packageId,
+    callPackageId
+  }) {
+    const p = this._resolvePackages({ packageId, callPackageId });
+    const tx = new Transaction();
+    tx.setSender(adminAddress);
+    tx.moveCall({
+      target: `${p.callPackageId}::dn_cetus::set_paused`,
+      typeArguments: [p.quoteCoinType, p.baseCoinType],
+      arguments: [
+        tx.object(vaultId),
+        tx.object(adminCapId),
+        tx.pure.bool(Boolean(paused))
+      ]
+    });
+    return tx;
+  }
+
+  /**
+   * Builds Admin PTB for `dn_cetus::claim_protocol_fees<USDC, SUI>`.
+   */
+  buildClaimProtocolFeesTx({
+    adminAddress,
+    vaultId = getDnVaultConfig().vaultObjectId,
+    adminCapId = getDnVaultConfig().adminCapId,
+    packageId,
+    callPackageId
+  }) {
+    const p = this._resolvePackages({ packageId, callPackageId });
+    const tx = new Transaction();
+    tx.setSender(adminAddress);
+    tx.moveCall({
+      target: `${p.callPackageId}::dn_cetus::claim_protocol_fees`,
+      typeArguments: [p.quoteCoinType, p.baseCoinType],
+      arguments: [
+        tx.object(vaultId),
+        tx.object(adminCapId)
       ]
     });
     return tx;

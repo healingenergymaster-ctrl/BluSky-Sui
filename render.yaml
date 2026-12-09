@@ -47,3 +47,13 @@ services:
         sync: false
       - key: DN_CETUS_POOL_ID
         value: 0x51e883ba7c0b566a26cbc8a94cd33eb0abd418a77cc1e60ad22fd9b1f29cd2ab
+      - key: DN_REHEDGE_DRIFT_PCT
+        value: "8"
+      - key: DN_REHEDGE_MIN_SUI
+        value: "1.5"
+      - key: DN_REHEDGE_COOLDOWN_MINUTES
+        value: "15"
+      - key: DN_HARVEST_INTERVAL_HOURS
+        value: "6"
+      - key: OPERATOR_LOW_GAS_SUI
+        value: "2.0"

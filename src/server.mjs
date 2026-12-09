@@ -140,6 +140,41 @@ async function fetchDnUserCostBasisUsd(userAddress, vaultId, packageId, userShar
   }
 }
 
+let operatorGasCache = { data: null, ts: 0 };
+
+async function getOperatorGasTelemetry(monitorDn = null) {
+  if (monitorDn?.operatorGas && Number.isFinite(monitorDn.operatorGas.suiBalance)) {
+    return monitorDn.operatorGas;
+  }
+  const addr = operatorAddress;
+  if (!addr) return null;
+  const now = Date.now();
+  if (operatorGasCache.data && now - operatorGasCache.ts < 60_000) {
+    return operatorGasCache.data;
+  }
+  try {
+    const balRes = await defaultCetusService.grpcClient.getBalance({ owner: addr, coinType: '0x2::sui::SUI' });
+    const b = balRes?.balance || balRes || {};
+    const totalMist = BigInt(b.balance || '0');
+    const coinMist = BigInt(b.coinBalance || b.balance || '0');
+    const suiBalance = Math.round((Number(totalMist) / 1e9) * 10000) / 10000;
+    const coinBalanceSui = Math.round((Number(coinMist) / 1e9) * 10000) / 10000;
+    const thresholdSui = Number(SUI_CONFIG.dnVault?.operatorLowGasSui || 2.0);
+    const data = {
+      address: addr,
+      suiBalance,
+      coinBalanceSui,
+      thresholdSui,
+      isLowGas: suiBalance < thresholdSui,
+      checkedAt: new Date(now).toISOString()
+    };
+    operatorGasCache = { data, ts: now };
+    return data;
+  } catch {
+    return operatorGasCache.data;
+  }
+}
+
 async function getLiveDnStatus(address = null, requestedVaultId = null, forceFresh = false) {
   const cfg = getDnVaultConfig();
   const vaultId = requestedVaultId || cfg.vaultObjectId || '';
@@ -161,9 +196,13 @@ async function getLiveDnStatus(address = null, requestedVaultId = null, forceFre
             actionTaken: monitorDn.actionTaken || 'HOLD',
             lastDigest: monitorDn.lastDigest || null,
             lastError: monitorDn.lastError || null,
+            cooldownRemainingSec: monitorDn.cooldownRemainingSec || 0,
+            lastRehedgeAt: monitorDn.lastRehedgeAt || null,
+            lastHarvestAt: monitorDn.lastHarvestAt || null,
             checkedAt: monitorDn.checkedAt || null
           }
         : null;
+      const operatorGas = await getOperatorGasTelemetry(monitorDn);
 
       const naviRates = await defaultNaviService.fetchLivePoolRates();
       if (!vaultId || !cfg.packageId) {
@@ -176,6 +215,7 @@ async function getLiveDnStatus(address = null, requestedVaultId = null, forceFre
           naviRates,
           cetusPoolId: cfg.cetusPoolId,
           keeper,
+          operatorGas,
           timestamp: new Date().toISOString()
         };
       }
@@ -202,6 +242,7 @@ async function getLiveDnStatus(address = null, requestedVaultId = null, forceFre
         userPosition,
         naviRates,
         keeper,
+        operatorGas,
         timestamp: new Date().toISOString()
       };
     })();

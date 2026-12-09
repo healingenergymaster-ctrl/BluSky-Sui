@@ -31,6 +31,10 @@ export class PositionMonitor {
     this.turbosPtbBuilder = new RebalancePtbBuilder(this.turbosService);
     this.dnVaultBuilder = new DnVaultPtbBuilder({ cetusService: this.cetusService });
     this.dnVaultStatus = null;
+    this.lastDnRehedgeAt = 0;
+    this.lastDnHarvestAt = 0;
+    this.operatorGasStatus = null;
+    this.lastOperatorGasCheckAt = 0;
 
     // Delta-neutral hedging engine (uses operator wallet for live Bluefin Pro auth)
     this.hedgingEngine = options.hedgingEngine || new HedgingEngine({
@@ -48,6 +52,47 @@ export class PositionMonitor {
       path.dirname(fileURLToPath(import.meta.url)),
       '../../.monitor-status.json'
     );
+    try {
+      if (fs.existsSync(this.statusFilePath)) {
+        const prev = JSON.parse(fs.readFileSync(this.statusFilePath, 'utf8'));
+        if (prev?.dnVault?.lastRehedgeAt) this.lastDnRehedgeAt = new Date(prev.dnVault.lastRehedgeAt).getTime() || 0;
+        if (prev?.dnVault?.lastHarvestAt) this.lastDnHarvestAt = new Date(prev.dnVault.lastHarvestAt).getTime() || 0;
+      }
+    } catch {}
+  }
+
+  async _checkOperatorGas(ownerAddress) {
+    if (!ownerAddress) return null;
+    const now = Date.now();
+    if (this.operatorGasStatus && now - this.lastOperatorGasCheckAt < 5 * 60_000) {
+      return this.operatorGasStatus;
+    }
+    try {
+      const grpcClient = this.cetusService.getGrpcClient();
+      const balRes = await grpcClient.getBalance({ owner: ownerAddress, coinType: '0x2::sui::SUI' });
+      const b = balRes?.balance || balRes || {};
+      const totalMist = BigInt(b.balance || '0');
+      const coinMist = BigInt(b.coinBalance || b.balance || '0');
+      const suiBalance = Math.round((Number(totalMist) / 1e9) * 10000) / 10000;
+      const coinBalanceSui = Math.round((Number(coinMist) / 1e9) * 10000) / 10000;
+      const thresholdSui = Number(SUI_CONFIG.dnVault?.operatorLowGasSui || 2.0);
+      const isLowGas = suiBalance < thresholdSui;
+      this.operatorGasStatus = {
+        address: ownerAddress,
+        suiBalance,
+        coinBalanceSui,
+        thresholdSui,
+        isLowGas,
+        checkedAt: new Date(now).toISOString()
+      };
+      this.lastOperatorGasCheckAt = now;
+      if (isLowGas) {
+        console.warn(`⚠️ [Operator Low Gas] ${ownerAddress.slice(0, 10)}... has ${suiBalance} SUI (< ${thresholdSui} SUI threshold)`);
+      }
+      return this.operatorGasStatus;
+    } catch {
+      return this.operatorGasStatus;
+    }
   }
 
   _persistStatus(record, primaryAnalysis, liveVaultSnapshot) {
@@ -628,9 +673,10 @@ export class PositionMonitor {
   /**
    * Monitors and maintains the 100% On-Chain Delta-Neutral Cetus + NAVI Vault (`dn_cetus`).
    * Priority order:
-   *   1. Critical HF (< 1.25): permissionless `emergency_deleverage(5000)`
-   *   2. Range drift triggered: atomic `rebalance_range`
-   *   3. Delta drift >= tolerance: atomic `rehedge_delta`
+   *   1. Critical HF (< 1.25): permissionless `emergency_deleverage(5000)` (no cooldown)
+   *   2. Range drift triggered: atomic `collect_cetus_reward + rebalance_range`
+   *   3. Delta drift >= tolerance: atomic `rehedge_delta` (respects cooldown unless urgent)
+   *   4. Periodic fee harvest: permissionless `harvest_and_supply_fees` (every 6h if fees >= min)
    */
   async evaluateDnVaultCycle(isLiveMode, ownerAddress) {
     const dnCfg = getDnVaultConfig();
@@ -639,11 +685,15 @@ export class PositionMonitor {
       return null;
     }
     try {
-      const snap = await this.dnVaultBuilder.getVaultSnapshot(dnCfg.vaultObjectId);
+      const [snap, operatorGas] = await Promise.all([
+        this.dnVaultBuilder.getVaultSnapshot(dnCfg.vaultObjectId),
+        this._checkOperatorGas(ownerAddress)
+      ]);
       if (!snap) return null;
 
       let actionTaken = 'HOLD';
       let lastDigest = null;
+      let cooldownRemainingSec = 0;
 
       const executeTx = async (tx, label) => {
         tx.setGasBudget(150_000_000);
@@ -670,6 +720,11 @@ export class PositionMonitor {
         return { mode: 'LIVE', success: true, digest: txRec.digest };
       };
 
+      const now = Date.now();
+      const cooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeCooldownMinutes || 15) * 60_000;
+      const harvestIntervalMs = Number(SUI_CONFIG.dnVault?.harvestIntervalHours || 6) * 3_600_000;
+      const harvestMinFeeUsd = Number(SUI_CONFIG.dnVault?.harvestMinFeeUsd || 0.25);
+
       let lastError = null;
       try {
         if (snap.actions.shouldEmergencyDeleverage) {
@@ -682,6 +737,8 @@ export class PositionMonitor {
           const res = await executeTx(tx, 'EMERGENCY_DELEVERAGE');
           actionTaken = `EMERGENCY_DELEVERAGE_${res.mode}`;
           lastDigest = res.digest;
+          this.lastDnRehedgeAt = now;
+          this.lastDnHarvestAt = now;
         } else if (!snap.paused && snap.hasPosition && dnCfg.operatorCapId) {
           if (snap.actions.shouldRebalance) {
             const { tx } = await this.dnVaultBuilder.buildRebalanceRangeTx({
@@ -693,16 +750,46 @@ export class PositionMonitor {
             const res = await executeTx(tx, 'REBALANCE_RANGE');
             actionTaken = `REBALANCE_${res.mode}`;
             lastDigest = res.digest;
+            this.lastDnRehedgeAt = now;
+            this.lastDnHarvestAt = now;
           } else if (snap.actions.shouldRehedge) {
-            const tx = await this.dnVaultBuilder.buildRehedgeDeltaTx({
-              operatorAddress: ownerAddress,
-              vaultId: dnCfg.vaultObjectId,
-              operatorCapId: dnCfg.operatorCapId,
-              cetusPoolId: snap.cetusPoolId
-            });
-            const res = await executeTx(tx, 'REHEDGE_DELTA');
-            actionTaken = `REHEDGE_${res.mode}`;
-            lastDigest = res.digest;
+            const elapsed = now - this.lastDnRehedgeAt;
+            if (!snap.actions.isUrgentRehedge && this.lastDnRehedgeAt > 0 && elapsed < cooldownMs) {
+              cooldownRemainingSec = Math.ceil((cooldownMs - elapsed) / 1000);
+              actionTaken = 'COOLDOWN_HOLD';
+            } else {
+              const tx = await this.dnVaultBuilder.buildRehedgeDeltaTx({
+                operatorAddress: ownerAddress,
+                vaultId: dnCfg.vaultObjectId,
+                operatorCapId: dnCfg.operatorCapId,
+                cetusPoolId: snap.cetusPoolId
+              });
+              const res = await executeTx(tx, 'REHEDGE_DELTA');
+              actionTaken = `REHEDGE_${res.mode}`;
+              lastDigest = res.digest;
+              this.lastDnRehedgeAt = now;
+              this.lastDnHarvestAt = now;
+            }
+          } else if (snap.positionId && (this.lastDnHarvestAt === 0 || (now - this.lastDnHarvestAt) >= harvestIntervalMs)) {
+            const pendingFees = await this.cetusService
+              .getAccruedFees(snap.cetusPoolId, snap.positionId, snap.currentPrice)
+              .catch(() => null);
+            const pendingUsd = Number(pendingFees?.totalFeesUsd || 0);
+            const overdue24h = this.lastDnHarvestAt > 0 && (now - this.lastDnHarvestAt) >= 24 * 3_600_000;
+            if (pendingUsd >= harvestMinFeeUsd || overdue24h) {
+              const tx = this.dnVaultBuilder.buildHarvestFeesTx({
+                callerAddress: ownerAddress,
+                vaultId: dnCfg.vaultObjectId,
+                cetusPoolId: snap.cetusPoolId
+              });
+              const res = await executeTx(tx, 'HARVEST_FEES');
+              actionTaken = `HARVEST_${res.mode}`;
+              lastDigest = res.digest;
+              this.lastDnHarvestAt = now;
+            } else {
+              // Checked fees; defer next check by half the harvest interval to avoid redundant RPC
+              if (this.lastDnHarvestAt === 0) this.lastDnHarvestAt = now;
+            }
           }
         }
       } catch (execErr) {
@@ -716,6 +803,10 @@ export class PositionMonitor {
         actionTaken,
         lastDigest,
         lastError,
+        cooldownRemainingSec,
+        lastRehedgeAt: this.lastDnRehedgeAt ? new Date(this.lastDnRehedgeAt).toISOString() : null,
+        lastHarvestAt: this.lastDnHarvestAt ? new Date(this.lastDnHarvestAt).toISOString() : null,
+        operatorGas,
         checkedAt: new Date().toISOString()
       };
       return this.dnVaultStatus;
