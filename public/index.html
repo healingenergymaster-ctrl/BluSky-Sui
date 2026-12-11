@@ -1159,7 +1159,7 @@
               </div>
             </div>
             <div id="withdrawExitDnNote" style="display: none; margin-bottom: 12px; padding: 9px 12px; border-radius: 10px; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.28); font-size: 11px; color: #34d399;">
-              🛡️ <strong>Pure Native USDC Exit:</strong> Atomically removes Cetus LP, repays NAVI SUI debt, withdraws NAVI collateral, and returns 100% Native USDC in one tx (works even if paused).
+              🛡️ <strong>Pure Native USDC Exit:</strong> Atomically removes CLMM LP, repays NAVI SUI debt, withdraws NAVI collateral, and returns 100% Native USDC in one tx (works even if paused).
             </div>
 
             <div class="calc-results">
@@ -1905,8 +1905,15 @@
       if (document.getElementById('withdrawExitModeGroup')) {
         document.getElementById('withdrawExitModeGroup').style.display = isSelectedVaultDn ? 'none' : 'block';
       }
+      const activeDexLabel = data.vault?.dex === 'turbos'
+        ? 'Turbos'
+        : (data.vault?.dex === 'cetus' ? 'Cetus' : (data.vault?.dexName?.split(' ')[0] || 'CLMM'));
       if (document.getElementById('withdrawExitDnNote')) {
-        document.getElementById('withdrawExitDnNote').style.display = isSelectedVaultDn ? 'block' : 'none';
+        const dnNoteEl = document.getElementById('withdrawExitDnNote');
+        dnNoteEl.style.display = isSelectedVaultDn ? 'block' : 'none';
+        if (isSelectedVaultDn) {
+          dnNoteEl.innerHTML = `🛡️ <strong>Pure Native USDC Exit:</strong> Atomically removes ${activeDexLabel} LP, repays NAVI SUI debt, withdraws NAVI collateral, and returns 100% Native USDC in one tx (works even if paused).`;
+        }
       }
       
       if (document.getElementById('networkBadge') && data.network) {
@@ -1927,10 +1934,8 @@
 
       if (document.getElementById('portfolioPanelTitle')) {
         const protoLabel = isSelectedVaultDn
-          ? 'Delta-Neutral'
-          : (data.vault?.dex === 'turbos'
-            ? 'Turbos'
-            : (data.vault?.dex === 'cetus' ? 'Cetus' : (data.vault?.dexName?.split(' ')[0] || 'Vault')));
+          ? `Delta-Neutral ${activeDexLabel}`
+          : activeDexLabel;
         document.getElementById('portfolioPanelTitle').textContent = `${isSelectedVaultDn ? '🛡️' : '💼'} My ${protoLabel} Vault Portfolio`;
       }
       if (document.getElementById('portfolioVaultSubtitle') && data.vault?.vaultName) {
@@ -2176,7 +2181,7 @@
       if (depSplitEl) {
         if (isSelectedVaultDn) {
           const tickNote = data.clmm ? ` [${data.clmm.lowerTick}, ${data.clmm.upperTick}]` : '';
-          depSplitEl.textContent = `~67% NAVI USDC Collateral + ~33% Cetus LP${tickNote} (Zero-Swap SUI Borrow)`;
+          depSplitEl.textContent = `~67% NAVI USDC Collateral + ~33% ${activeDexLabel} LP${tickNote} (Zero-Swap SUI Borrow)`;
         } else if (data.vaultAllocation) {
           const uPct = data.vaultAllocation.usdcPct;
           const sPct = data.vaultAllocation.suiPct;
@@ -2658,8 +2663,9 @@
       const monthlyForegone = annualForegone / 12;
 
       document.getElementById('previewWithdrawUsd').textContent = '$' + totalUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 }) + ' USD';
+      const wdDnDexLabel = selectedVaultKey === 'dn_turbos005' ? 'Turbos' : 'Cetus';
       document.getElementById('previewWithdrawSplit').textContent = isSelectedVaultDn
-        ? `~$${totalUsd.toFixed(4)} Pure Native USDC (NAVI unwind + Cetus LP exit)`
+        ? `~$${totalUsd.toFixed(4)} Pure Native USDC (NAVI unwind + ${wdDnDexLabel} LP exit)`
         : (withdrawExitInUsdc
           ? `~$${(totalUsd * 0.998).toFixed(4)} USDC (100% USDC Auto-Swap)`
           : `$${usdcPart.toFixed(4)} USDC + ${suiPart.toFixed(4)} SUI`);
