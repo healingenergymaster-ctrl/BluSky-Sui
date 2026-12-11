@@ -974,7 +974,7 @@
         <!-- 100% On-Chain Delta-Neutral Vault Panel (NAVI Protocol + Cetus 0.05%) -->
         <div class="panel" id="hedgingPanel">
           <div class="panel-header">
-            <div class="panel-title">🛡️ On-Chain Delta-Neutral Vault (NAVI + Cetus 0.05%)</div>
+            <div class="panel-title" id="dnPanelTitle">🛡️ On-Chain Delta-Neutral Vault (NAVI + Cetus 0.05%)</div>
             <div class="badge" id="hedgeBadge" style="background: rgba(34, 211, 238, 0.15); color: var(--cyan); border: 1px solid rgba(34, 211, 238, 0.3);">
               ⏳ SYNCING ON-CHAIN...
             </div>
@@ -986,7 +986,7 @@
 
           <div class="hedge-grid">
             <div class="hedge-tile">
-              <div class="hedge-tile-title">Cetus LP Spot SUI (&Delta;<sub>spot</sub>)</div>
+              <div class="hedge-tile-title" id="dnSpotDeltaTitle">Cetus LP Spot SUI (&Delta;<sub>spot</sub>)</div>
               <div class="hedge-tile-val" id="valSpotDelta" style="color: var(--blue);">-- SUI</div>
               <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px;" id="valSpotDeltaUsd">Loading LP leg...</div>
               <div style="font-size: 10px; color: var(--cyan); margin-top: 2px; display: none;" id="valSpotDeltaBreakdown"></div>
@@ -1453,12 +1453,14 @@
     let lastDnStatus = null;
     let lastDnFetchTs = 0;
     let lastDnFetchAddr = '';
+    let lastDnFetchDex = '';
     let isSelectedVaultDn = false;
 
     async function fetchDnStatus(opts = {}) {
       const addr = (currentWallet?.address || '').toLowerCase();
+      const targetDex = selectedVaultKey === 'dn_turbos005' ? 'turbos' : 'cetus';
       const now = Date.now();
-      if (!opts.force && lastDnStatus && addr === lastDnFetchAddr && (now - lastDnFetchTs) < 8000) {
+      if (!opts.force && lastDnStatus && addr === lastDnFetchAddr && targetDex === lastDnFetchDex && (now - lastDnFetchTs) < 8000) {
         return;
       }
       const seq = ++dnStatusFetchSeq;
@@ -1468,9 +1470,11 @@
       dnStatusAbortController = new AbortController();
       lastDnFetchTs = now;
       lastDnFetchAddr = addr;
+      lastDnFetchDex = targetDex;
 
       try {
         const params = new URLSearchParams();
+        params.set('dex', targetDex);
         if (currentWallet?.address) params.set('address', currentWallet.address);
         if (opts.fresh) params.set('fresh', '1');
         const qs = params.toString();
@@ -1522,6 +1526,8 @@
       }
 
       const snap = dnData.snapshot;
+      const isTurbosDn = (dnData.dex === 'turbos' || snap.dex === 'turbos');
+      const dnDexLabel = isTurbosDn ? 'Turbos' : 'Cetus';
       const legs = snap.legs || {};
       const delta = snap.delta || {};
       const health = snap.health || {};
@@ -1531,8 +1537,16 @@
       const explorerBase = dnData.network === 'testnet' ? 'https://testnet.suivision.xyz' : 'https://suivision.xyz';
       const shortId = (id) => (id && id.length > 14 ? `${id.slice(0, 6)}...${id.slice(-4)}` : (id || 'N/A'));
 
+      const dnTitleEl = document.getElementById('dnPanelTitle');
+      if (dnTitleEl) {
+        dnTitleEl.textContent = `🛡️ On-Chain Delta-Neutral Vault (NAVI + ${dnDexLabel} 0.05%)`;
+      }
+      const dnSpotTitleEl = document.getElementById('dnSpotDeltaTitle');
+      if (dnSpotTitleEl) {
+        dnSpotTitleEl.innerHTML = `${dnDexLabel} LP Spot SUI (&Delta;<sub>spot</sub>)`;
+      }
       if (descEl) {
-        descEl.textContent = '100% on-chain self-funded delta-neutral vault: supplies USDC collateral to NAVI Protocol and borrows matching SUI to hedge Cetus 0.05% CLMM LP exposure with zero perp/CEX risk.';
+        descEl.textContent = `100% on-chain self-funded delta-neutral vault: supplies USDC collateral to NAVI Protocol and borrows matching SUI to hedge ${dnDexLabel} 0.05% CLMM LP exposure with zero perp/CEX risk.`;
       }
 
       // Tile 1: Cetus LP Spot SUI
@@ -1579,7 +1593,7 @@
         carryEl.style.color = netCarry >= 0 ? 'var(--green)' : 'var(--amber)';
       }
       if (carrySubEl) {
-        carrySubEl.textContent = `USDC +${usdcApy.toFixed(1)}% · SUI -${suiBorrow.toFixed(1)}% · +Cetus Fees`;
+        carrySubEl.textContent = `USDC +${usdcApy.toFixed(1)}% · SUI -${suiBorrow.toFixed(1)}% · +${dnDexLabel} Fees`;
       }
 
       // Strip 1: NAV, Cap & Health Factor
@@ -1616,7 +1630,7 @@
       if (nftLink) {
         if (snap.positionId) {
           nftLink.href = `${explorerBase}/object/${snap.positionId}`;
-          nftLink.textContent = `Cetus NFT (${shortId(snap.positionId)}) ↗`;
+          nftLink.textContent = `${dnDexLabel} NFT (${shortId(snap.positionId)}) ↗`;
           nftLink.style.display = 'inline';
         } else {
           nftLink.style.display = 'none';
@@ -1631,7 +1645,7 @@
           ? `● IN RANGE (${Number(range.progressPct || 0).toFixed(1)}%)`
           : `⚠️ OUT OF RANGE (${range.isBelow ? 'Below' : 'Above'})`;
         rows.push({
-          left: `<strong>Cetus 0.05% LP:</strong> $${Number(range.priceLower || 0).toFixed(4)} – $${Number(range.priceUpper || 0).toFixed(4)} · Ticks [${snap.lowerTick}, ${snap.upperTick}]`,
+          left: `<strong>${dnDexLabel} 0.05% LP:</strong> $${Number(range.priceLower || 0).toFixed(4)} – $${Number(range.priceUpper || 0).toFixed(4)} · Ticks [${snap.lowerTick}, ${snap.upperTick}]`,
           right: rangePillText,
           rightColor: rangePillColor
         });
@@ -1780,7 +1794,7 @@
         updateUI(cached);
       }
       setVaultLoadingState(vaultKey);
-      fetchStatus({ showLoading: true });
+      fetchStatus({ showLoading: true, forceDn: vaultKey.startsWith('dn_') || lastDnFetchDex === 'turbos' });
     }
 
     function renderVaultSelector(availableVaults, activeKey) {
@@ -2489,10 +2503,11 @@
         }
 
         const isDn = Boolean(isSelectedVaultDn);
+        const dnDexLabel = selectedVaultKey === 'dn_turbos005' ? 'Turbos' : 'Cetus';
         showNotice(
           'success',
           isDn
-            ? `Preparing Delta-Neutral NAVI+Cetus Deposit PTB for $${amount.toFixed(2)} USDC (${gasPriorityMultiplier}x priority gas)...`
+            ? `Preparing Delta-Neutral NAVI+${dnDexLabel} Deposit PTB for $${amount.toFixed(2)} USDC (${gasPriorityMultiplier}x priority gas)...`
             : `Preparing live Mainnet Zap PTB for $${amount.toFixed(2)} USDC (${gasPriorityMultiplier}x priority gas)...`
         );
         try {
@@ -2513,7 +2528,7 @@
           showNotice(
             'success',
             isDn
-              ? `Depositing $${amount.toFixed(2)} USDC (~67% NAVI collateral + zero-swap SUI borrow into Cetus LP). Est. ${Number(s.estSharesOut || 0).toLocaleString()} DnVaultShares. Confirm in ${signingCtx.wallet.name}...`
+              ? `Depositing $${amount.toFixed(2)} USDC (~67% NAVI collateral + zero-swap SUI borrow into ${dnDexLabel} LP). Est. ${Number(s.estSharesOut || 0).toLocaleString()} DnVaultShares. Confirm in ${signingCtx.wallet.name}...`
               : `Swapping ~$${(s.swapUsdcAmount || 0).toFixed(3)} USDC (${s.swapPctOfDeposit || 0}%) to SUI & adding to CLMM LP. Confirm in ${signingCtx.wallet.name}...`
           );
 
@@ -2701,7 +2716,7 @@
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(
               isDn
-                ? { userAddress: currentWallet.address, shares: String(sharesInt), gasPriorityMultiplier }
+                ? { userAddress: currentWallet.address, shares: String(sharesInt), vault: selectedVaultKey, gasPriorityMultiplier }
                 : { userAddress: currentWallet.address, shares: String(sharesInt), vault: selectedVaultKey, exitInUsdc: withdrawExitInUsdc, gasPriorityMultiplier }
             )
           });

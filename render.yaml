@@ -47,6 +47,12 @@ services:
         sync: false
       - key: DN_CETUS_POOL_ID
         value: 0x51e883ba7c0b566a26cbc8a94cd33eb0abd418a77cc1e60ad22fd9b1f29cd2ab
+      - key: DN_TURBOS_VAULT_OBJECT_ID
+        sync: false
+      - key: DN_TURBOS_VAULT_OPERATOR_CAP
+        sync: false
+      - key: DN_TURBOS_POOL_ID
+        value: 0x0df4f02d0e210169cb6d5aabd03c3058328c06f2c4dbb0804faa041159c78443
       - key: DN_REHEDGE_DRIFT_PCT
         value: "8"
       - key: DN_REHEDGE_MIN_SUI

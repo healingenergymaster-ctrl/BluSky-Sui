@@ -11,6 +11,7 @@ import { WalletManager } from './wallet.mjs';
 import { CetusRebalancePtbBuilder } from '../ptb/cetusRebalanceBuilder.mjs';
 import { RebalancePtbBuilder } from '../ptb/rebalanceBuilder.mjs';
 import { DnVaultPtbBuilder, getDnVaultConfig } from '../ptb/dnVaultBuilder.mjs';
+import { DnTurbosVaultPtbBuilder, getDnTurbosVaultConfig } from '../ptb/dnTurbosVaultBuilder.mjs';
 import { HedgingEngine } from '../hedging/hedgingEngine.mjs';
 import {
   computeTargetTickRange,
@@ -26,13 +27,18 @@ export class PositionMonitor {
     this.turbosService = options.turbosService || new TurbosService();
     this.wallet = options.wallet || new WalletManager();
 
-    // PTB Builders for both protocols + On-Chain Delta-Neutral Vault
+    // PTB Builders for both protocols + On-Chain Delta-Neutral Vaults (Cetus + Turbos)
     this.cetusPtbBuilder = new CetusRebalancePtbBuilder(this.cetusService);
     this.turbosPtbBuilder = new RebalancePtbBuilder(this.turbosService);
     this.dnVaultBuilder = new DnVaultPtbBuilder({ cetusService: this.cetusService });
+    this.dnTurbosVaultBuilder = new DnTurbosVaultPtbBuilder({ turbosService: this.turbosService });
     this.dnVaultStatus = null;
-    this.lastDnRehedgeAt = 0;
-    this.lastDnHarvestAt = 0;
+    this.dnTurbosVaultStatus = null;
+    this.dnVaults = {};
+    this.dnTimers = {
+      dn_cetus005: { lastRehedgeAt: 0, lastHarvestAt: 0 },
+      dn_turbos005: { lastRehedgeAt: 0, lastHarvestAt: 0 }
+    };
     this.operatorGasStatus = null;
     this.lastOperatorGasCheckAt = 0;
 
@@ -55,8 +61,12 @@ export class PositionMonitor {
     try {
       if (fs.existsSync(this.statusFilePath)) {
         const prev = JSON.parse(fs.readFileSync(this.statusFilePath, 'utf8'));
-        if (prev?.dnVault?.lastRehedgeAt) this.lastDnRehedgeAt = new Date(prev.dnVault.lastRehedgeAt).getTime() || 0;
-        if (prev?.dnVault?.lastHarvestAt) this.lastDnHarvestAt = new Date(prev.dnVault.lastHarvestAt).getTime() || 0;
+        const cetusPrev = prev?.dnVaults?.dn_cetus005 || prev?.dnVault || null;
+        if (cetusPrev?.lastRehedgeAt) this.dnTimers.dn_cetus005.lastRehedgeAt = new Date(cetusPrev.lastRehedgeAt).getTime() || 0;
+        if (cetusPrev?.lastHarvestAt) this.dnTimers.dn_cetus005.lastHarvestAt = new Date(cetusPrev.lastHarvestAt).getTime() || 0;
+        const turbosPrev = prev?.dnVaults?.dn_turbos005 || null;
+        if (turbosPrev?.lastRehedgeAt) this.dnTimers.dn_turbos005.lastRehedgeAt = new Date(turbosPrev.lastRehedgeAt).getTime() || 0;
+        if (turbosPrev?.lastHarvestAt) this.dnTimers.dn_turbos005.lastHarvestAt = new Date(turbosPrev.lastHarvestAt).getTime() || 0;
       }
     } catch {}
   }
@@ -145,6 +155,7 @@ export class PositionMonitor {
         } : null,
         vaults: this.vaultStatuses,
         dnVault: this.dnVaultStatus,
+        dnVaults: this.dnVaults,
         recentEvents: this.liveEvents.slice(0, 10)
       };
       const tmpPath = `${this.statusFilePath}.tmp`;
@@ -671,24 +682,51 @@ export class PositionMonitor {
   }
 
   /**
-   * Monitors and maintains the 100% On-Chain Delta-Neutral Cetus + NAVI Vault (`dn_cetus`).
-   * Priority order:
+   * Monitors and maintains all configured 100% On-Chain Delta-Neutral Vaults (`dn_cetus` + `dn_turbos`).
+   * Priority order per vault:
    *   1. Critical HF (< 1.25): permissionless `emergency_deleverage(5000)` (no cooldown)
-   *   2. Range drift triggered: atomic `collect_cetus_reward + rebalance_range`
+   *   2. Range drift triggered: atomic reward collection + `rebalance_range`
    *   3. Delta drift >= tolerance: atomic `rehedge_delta` (respects cooldown unless urgent)
    *   4. Periodic fee harvest: permissionless `harvest_and_supply_fees` (every 6h if fees >= min)
    */
   async evaluateDnVaultCycle(isLiveMode, ownerAddress) {
-    const dnCfg = getDnVaultConfig();
-    if (!dnCfg.vaultObjectId || !dnCfg.packageId) {
-      this.dnVaultStatus = null;
+    const operatorGas = await this._checkOperatorGas(ownerAddress);
+    const cetusCfg = getDnVaultConfig();
+    const turbosCfg = getDnTurbosVaultConfig();
+
+    this.dnVaultStatus = await this._evaluateSingleDnVault({
+      vaultKey: 'dn_cetus005',
+      dex: 'cetus',
+      dnCfg: cetusCfg,
+      builder: this.dnVaultBuilder,
+      isLiveMode,
+      ownerAddress,
+      operatorGas
+    });
+    this.dnTurbosVaultStatus = await this._evaluateSingleDnVault({
+      vaultKey: 'dn_turbos005',
+      dex: 'turbos',
+      dnCfg: turbosCfg,
+      builder: this.dnTurbosVaultBuilder,
+      isLiveMode,
+      ownerAddress,
+      operatorGas
+    });
+    this.dnVaults = {
+      ...(this.dnVaultStatus ? { dn_cetus005: this.dnVaultStatus } : {}),
+      ...(this.dnTurbosVaultStatus ? { dn_turbos005: this.dnTurbosVaultStatus } : {})
+    };
+    return this.dnVaultStatus || this.dnTurbosVaultStatus;
+  }
+
+  async _evaluateSingleDnVault({ vaultKey, dex, dnCfg, builder, isLiveMode, ownerAddress, operatorGas }) {
+    if (!dnCfg?.vaultObjectId || !dnCfg?.packageId) {
       return null;
     }
+    const timers = this.dnTimers[vaultKey] || (this.dnTimers[vaultKey] = { lastRehedgeAt: 0, lastHarvestAt: 0 });
+    const tag = dex === 'turbos' ? 'DN Turbos Keeper' : 'DN Cetus Keeper';
     try {
-      const [snap, operatorGas] = await Promise.all([
-        this.dnVaultBuilder.getVaultSnapshot(dnCfg.vaultObjectId),
-        this._checkOperatorGas(ownerAddress)
-      ]);
+      const snap = await builder.getVaultSnapshot(dnCfg.vaultObjectId);
       if (!snap) return null;
 
       let actionTaken = 'HOLD';
@@ -697,12 +735,12 @@ export class PositionMonitor {
 
       const executeTx = async (tx, label) => {
         tx.setGasBudget(150_000_000);
-        const grpcClient = this.cetusService.getGrpcClient();
+        const grpcClient = dex === 'turbos' ? this.turbosService.getGrpcClient() : this.cetusService.getGrpcClient();
         const txBytes = await tx.build({ client: grpcClient });
         if (!isLiveMode || !this.wallet.isConfigured()) {
           const sim = await grpcClient.simulateTransaction({ transaction: txBytes, include: { effects: true } });
           const simRes = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
-          console.log(`🧪 [DN Keeper DRY-RUN ${label}] success=${Boolean(simRes?.status?.success)}`);
+          console.log(`🧪 [${tag} DRY-RUN ${label}] success=${Boolean(simRes?.status?.success)}`);
           return { mode: 'DRY_RUN', success: Boolean(simRes?.status?.success), digest: null };
         }
         const sig = await this.wallet.getKeypair().signTransaction(txBytes);
@@ -716,7 +754,7 @@ export class PositionMonitor {
         if (!txRec?.status?.success) {
           throw new Error(`${label} failed: ${JSON.stringify(txRec?.status?.error)}`);
         }
-        console.log(`✅ [DN Keeper LIVE ${label}] digest=${txRec.digest}`);
+        console.log(`✅ [${tag} LIVE ${label}] digest=${txRec.digest}`);
         return { mode: 'LIVE', success: true, digest: txRec.digest };
       };
 
@@ -724,94 +762,100 @@ export class PositionMonitor {
       const cooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeCooldownMinutes || 15) * 60_000;
       const harvestIntervalMs = Number(SUI_CONFIG.dnVault?.harvestIntervalHours || 6) * 3_600_000;
       const harvestMinFeeUsd = Number(SUI_CONFIG.dnVault?.harvestMinFeeUsd || 0.25);
+      const poolOverride = dex === 'turbos'
+        ? { turbosPoolId: snap.turbosPoolId, feeType: snap.feeType }
+        : { cetusPoolId: snap.cetusPoolId };
 
       let lastError = null;
       try {
         if (snap.actions.shouldEmergencyDeleverage) {
-          const tx = await this.dnVaultBuilder.buildEmergencyDeleverageTx({
+          const tx = await builder.buildEmergencyDeleverageTx({
             callerAddress: ownerAddress,
             vaultId: dnCfg.vaultObjectId,
-            cetusPoolId: snap.cetusPoolId,
+            ...poolOverride,
             deleverageBps: 5000
           });
           const res = await executeTx(tx, 'EMERGENCY_DELEVERAGE');
           actionTaken = `EMERGENCY_DELEVERAGE_${res.mode}`;
           lastDigest = res.digest;
-          this.lastDnRehedgeAt = now;
-          this.lastDnHarvestAt = now;
+          timers.lastRehedgeAt = now;
+          timers.lastHarvestAt = now;
         } else if (!snap.paused && snap.hasPosition && dnCfg.operatorCapId) {
           if (snap.actions.shouldRebalance) {
-            const { tx } = await this.dnVaultBuilder.buildRebalanceRangeTx({
+            const { tx } = await builder.buildRebalanceRangeTx({
               operatorAddress: ownerAddress,
               vaultId: dnCfg.vaultObjectId,
               operatorCapId: dnCfg.operatorCapId,
-              cetusPoolId: snap.cetusPoolId
+              ...poolOverride
             });
             const res = await executeTx(tx, 'REBALANCE_RANGE');
             actionTaken = `REBALANCE_${res.mode}`;
             lastDigest = res.digest;
-            this.lastDnRehedgeAt = now;
-            this.lastDnHarvestAt = now;
+            timers.lastRehedgeAt = now;
+            timers.lastHarvestAt = now;
           } else if (snap.actions.shouldRehedge) {
-            const elapsed = now - this.lastDnRehedgeAt;
-            if (!snap.actions.isUrgentRehedge && this.lastDnRehedgeAt > 0 && elapsed < cooldownMs) {
+            const elapsed = now - timers.lastRehedgeAt;
+            if (!snap.actions.isUrgentRehedge && timers.lastRehedgeAt > 0 && elapsed < cooldownMs) {
               cooldownRemainingSec = Math.ceil((cooldownMs - elapsed) / 1000);
               actionTaken = 'COOLDOWN_HOLD';
             } else {
-              const tx = await this.dnVaultBuilder.buildRehedgeDeltaTx({
+              const tx = await builder.buildRehedgeDeltaTx({
                 operatorAddress: ownerAddress,
                 vaultId: dnCfg.vaultObjectId,
                 operatorCapId: dnCfg.operatorCapId,
-                cetusPoolId: snap.cetusPoolId
+                ...poolOverride
               });
               const res = await executeTx(tx, 'REHEDGE_DELTA');
               actionTaken = `REHEDGE_${res.mode}`;
               lastDigest = res.digest;
-              this.lastDnRehedgeAt = now;
-              this.lastDnHarvestAt = now;
+              timers.lastRehedgeAt = now;
+              timers.lastHarvestAt = now;
             }
-          } else if (snap.positionId && (this.lastDnHarvestAt === 0 || (now - this.lastDnHarvestAt) >= harvestIntervalMs)) {
-            const pendingFees = await this.cetusService
-              .getAccruedFees(snap.cetusPoolId, snap.positionId, snap.currentPrice)
-              .catch(() => null);
+          } else if (snap.positionId && (timers.lastHarvestAt === 0 || (now - timers.lastHarvestAt) >= harvestIntervalMs)) {
+            const pendingFees = dex === 'turbos'
+              ? await this.turbosService
+                  .getVaultAccruedFees(null, snap.pool, null, ownerAddress, snap.innerPosition)
+                  .catch(() => null)
+              : await this.cetusService
+                  .getAccruedFees(snap.cetusPoolId, snap.positionId, snap.currentPrice)
+                  .catch(() => null);
             const pendingUsd = Number(pendingFees?.totalFeesUsd || 0);
-            const overdue24h = this.lastDnHarvestAt > 0 && (now - this.lastDnHarvestAt) >= 24 * 3_600_000;
+            const overdue24h = timers.lastHarvestAt > 0 && (now - timers.lastHarvestAt) >= 24 * 3_600_000;
             if (pendingUsd >= harvestMinFeeUsd || overdue24h) {
-              const tx = this.dnVaultBuilder.buildHarvestFeesTx({
+              const tx = builder.buildHarvestFeesTx({
                 callerAddress: ownerAddress,
                 vaultId: dnCfg.vaultObjectId,
-                cetusPoolId: snap.cetusPoolId
+                ...poolOverride
               });
               const res = await executeTx(tx, 'HARVEST_FEES');
               actionTaken = `HARVEST_${res.mode}`;
               lastDigest = res.digest;
-              this.lastDnHarvestAt = now;
+              timers.lastHarvestAt = now;
             } else {
-              // Checked fees; defer next check by half the harvest interval to avoid redundant RPC
-              if (this.lastDnHarvestAt === 0) this.lastDnHarvestAt = now;
+              if (timers.lastHarvestAt === 0) timers.lastHarvestAt = now;
             }
           }
         }
       } catch (execErr) {
         actionTaken = 'KEEPER_ERROR';
         lastError = execErr.message;
-        console.warn(`⚠️ [DN Vault Keeper Action] ${execErr.message}`);
+        console.warn(`⚠️ [${tag} Action] ${execErr.message}`);
       }
 
-      this.dnVaultStatus = {
+      return {
         ...snap,
+        vaultKey,
         actionTaken,
         lastDigest,
         lastError,
         cooldownRemainingSec,
-        lastRehedgeAt: this.lastDnRehedgeAt ? new Date(this.lastDnRehedgeAt).toISOString() : null,
-        lastHarvestAt: this.lastDnHarvestAt ? new Date(this.lastDnHarvestAt).toISOString() : null,
+        lastRehedgeAt: timers.lastRehedgeAt ? new Date(timers.lastRehedgeAt).toISOString() : null,
+        lastHarvestAt: timers.lastHarvestAt ? new Date(timers.lastHarvestAt).toISOString() : null,
         operatorGas,
         checkedAt: new Date().toISOString()
       };
-      return this.dnVaultStatus;
     } catch (err) {
-      console.warn(`⚠️ [DN Vault Keeper] ${err.message}`);
+      console.warn(`⚠️ [${tag}] ${err.message}`);
       return null;
     }
   }

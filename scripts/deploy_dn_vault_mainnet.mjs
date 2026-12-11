@@ -2,18 +2,18 @@
 // Staged Mainnet Deployment & Initialization Script for `blusky_dn_vault` (Cetus + NAVI Delta-Neutral Vault)
 //
 // Usage:
-//   node scripts/deploy_dn_vault_mainnet.mjs --dry-run                       # Safe simulation (default)
-//   node scripts/deploy_dn_vault_mainnet.mjs --publish                       # Publish Move package to Mainnet
-//   node scripts/deploy_dn_vault_mainnet.mjs --upgrade [--dry-run]           # Upgrade existing package via UpgradeCap
-//   node scripts/deploy_dn_vault_mainnet.mjs --migrate [--dry-run]           # Migrate vault version via AdminCap
-//   node scripts/deploy_dn_vault_mainnet.mjs --rebalance [--dry-run]         # Collect Cetus rewards & rebalance range
-//   node scripts/deploy_dn_vault_mainnet.mjs --rehedge [--dry-run]           # Force delta re-hedge via OperatorCap
-//   node scripts/deploy_dn_vault_mainnet.mjs --harvest [--dry-run]           # Harvest Cetus fees & supply to NAVI
-//   node scripts/deploy_dn_vault_mainnet.mjs --set-max-tvl 2500 [--dry-run]  # Update TVL cap via AdminCap
-//   node scripts/deploy_dn_vault_mainnet.mjs --pause|--unpause [--dry-run]   # Toggle deposit pause via AdminCap
-//   node scripts/deploy_dn_vault_mainnet.mjs --claim-fees [--dry-run]        # Claim accrued protocol fees via AdminCap
-//   node scripts/deploy_dn_vault_mainnet.mjs --create-vault --max-tvl 500    # Create DnCetusVault ($500 cap)
-//   node scripts/deploy_dn_vault_mainnet.mjs --seed 15                       # Open initial ±10% range with $15 USDC
+//   node scripts/deploy_dn_vault_mainnet.mjs --dry-run                             # Safe simulation (default)
+//   node scripts/deploy_dn_vault_mainnet.mjs --publish                             # Publish Move package to Mainnet
+//   node scripts/deploy_dn_vault_mainnet.mjs --upgrade [--dry-run]                 # Upgrade existing package via UpgradeCap
+//   node scripts/deploy_dn_vault_mainnet.mjs --create-vault [--dex turbos] --max-tvl 500
+//   node scripts/deploy_dn_vault_mainnet.mjs --seed 15 [--dex turbos]              # Open initial ±10% range with $15 USDC
+//   node scripts/deploy_dn_vault_mainnet.mjs --migrate [--dex turbos] [--dry-run]  # Migrate vault version via AdminCap
+//   node scripts/deploy_dn_vault_mainnet.mjs --rebalance [--dex turbos] [--dry-run]
+//   node scripts/deploy_dn_vault_mainnet.mjs --rehedge [--dex turbos] [--dry-run]  # Force delta re-hedge via OperatorCap
+//   node scripts/deploy_dn_vault_mainnet.mjs --harvest [--dex turbos] [--dry-run]  # Harvest LP fees & supply to NAVI
+//   node scripts/deploy_dn_vault_mainnet.mjs --set-max-tvl 2500 [--dex turbos] [--dry-run]
+//   node scripts/deploy_dn_vault_mainnet.mjs --pause|--unpause [--dex turbos] [--dry-run]
+//   node scripts/deploy_dn_vault_mainnet.mjs --claim-fees [--dex turbos] [--dry-run]
 
 import fs from 'fs';
 import path from 'path';
@@ -25,7 +25,9 @@ import { Transaction } from '@mysten/sui/transactions';
 import { normalizeSuiObjectId } from '@mysten/sui/utils';
 import { WalletManager } from '../src/services/wallet.mjs';
 import { CetusService, CETUS_CONFIG } from '../src/services/cetus.mjs';
+import { TurbosService } from '../src/services/turbos.mjs';
 import { DnVaultPtbBuilder, getDnVaultConfig } from '../src/ptb/dnVaultBuilder.mjs';
+import { DnTurbosVaultPtbBuilder, getDnTurbosVaultConfig } from '../src/ptb/dnTurbosVaultBuilder.mjs';
 import { computeTargetTickRange } from '../src/strategy/rebalanceMath.mjs';
 import { SUI_CONFIG } from '../src/config.mjs';
 
@@ -199,7 +201,7 @@ async function runUpgrade({ dryRun, sender, keypair, grpcClient }) {
 
   const tx = new Transaction();
   tx.setSender(sender);
-  tx.setGasBudget(2_000_000_000);
+  tx.setGasBudget(2_500_000_000);
 
   const [ticket] = tx.moveCall({
     target: '0x2::package::authorize_upgrade',
@@ -270,12 +272,12 @@ async function runUpgrade({ dryRun, sender, keypair, grpcClient }) {
   return { newPackageId, digest: txRec.digest };
 }
 
-async function runMigrate({ dryRun, sender, keypair, grpcClient, builder }) {
-  const cfg = getDnVaultConfig();
+async function runMigrate({ dex, dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = dex === 'turbos' ? getDnTurbosVaultConfig() : getDnVaultConfig();
   if (!cfg.vaultObjectId || !cfg.adminCapId || !cfg.callPackageId) {
-    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_ADMIN_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+    throw new Error(`DN ${dex.toUpperCase()} vaultObjectId, adminCapId, and DN_VAULT_CALL_PACKAGE_ID must be set`);
   }
-  console.log(`🔄 Migrating DnCetusVault ${cfg.vaultObjectId} using callPackageId ${cfg.callPackageId}...`);
+  console.log(`🔄 Migrating ${dex === 'turbos' ? 'DnTurbosVault' : 'DnCetusVault'} ${cfg.vaultObjectId} using callPackageId ${cfg.callPackageId}...`);
   const tx = builder.buildMigrateVersionTx({
     adminAddress: sender,
     vaultId: cfg.vaultObjectId,
@@ -283,70 +285,26 @@ async function runMigrate({ dryRun, sender, keypair, grpcClient, builder }) {
     packageId: cfg.packageId,
     callPackageId: cfg.callPackageId
   });
-  tx.setGasBudget(50_000_000);
-  const txBytes = await tx.build({ client: grpcClient });
-  const sim = await grpcClient.simulateTransaction({ transaction: txBytes, include: { effects: true } });
-  const simRes = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
-  if (!simRes?.status?.success) {
-    throw new Error(`migrate_version simulation failed: ${JSON.stringify(simRes?.status?.error)}`);
-  }
-  console.log('✅ migrate_version dry-run PASSED!');
-  if (dryRun) return null;
-
-  const sig = await keypair.signTransaction(txBytes);
-  const execRes = await grpcClient.executeTransaction({
-    transaction: txBytes,
-    signatures: [sig.signature],
-    include: { effects: true }
-  });
-  const txRec = execRes.$kind === 'Transaction' ? execRes.Transaction : execRes.FailedTransaction;
-  if (!txRec?.status?.success) {
-    throw new Error(`migrate_version execution failed: ${JSON.stringify(txRec?.status?.error)}`);
-  }
-  await grpcClient.waitForTransaction({ digest: txRec.digest });
-  console.log(`🚀 Vault migrated to latest version! Digest: ${txRec.digest}`);
-  return { digest: txRec.digest };
+  return simulateAndMaybeExecute({ tx, label: `migrate_version(${dex})`, gasBudget: 50_000_000, dryRun, keypair, grpcClient });
 }
 
-async function runRebalance({ dryRun, sender, keypair, grpcClient, builder }) {
-  const cfg = getDnVaultConfig();
+async function runRebalance({ dex, dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = dex === 'turbos' ? getDnTurbosVaultConfig() : getDnVaultConfig();
   if (!cfg.vaultObjectId || !cfg.operatorCapId || !cfg.callPackageId) {
-    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_OPERATOR_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+    throw new Error(`DN ${dex.toUpperCase()} vaultObjectId, operatorCapId, and DN_VAULT_CALL_PACKAGE_ID must be set`);
   }
-  console.log(`⚡ Building Cetus reward collection + atomic rebalance_range for ${cfg.vaultObjectId}...`);
+  console.log(`⚡ Building ${dex.toUpperCase()} reward collection + atomic rebalance_range for ${cfg.vaultObjectId}...`);
   const { tx, lowerTick, upperTick, targetLpQuoteRaw, rewardCoins } = await builder.buildRebalanceRangeTx({
     operatorAddress: sender,
     vaultId: cfg.vaultObjectId,
     operatorCapId: cfg.operatorCapId,
-    cetusPoolId: cfg.cetusPoolId,
+    ...(dex === 'turbos' ? { turbosPoolId: cfg.turbosPoolId, feeType: cfg.feeType } : { cetusPoolId: cfg.cetusPoolId }),
     packageId: cfg.packageId,
     callPackageId: cfg.callPackageId,
     includePythVaa: hasFlag('--pyth-vaa')
   });
   console.log(`   Target ticks: [${lowerTick}, ${upperTick}], targetLpQuoteRaw=${targetLpQuoteRaw}, rewarders=${rewardCoins.length}`);
-  tx.setGasBudget(150_000_000);
-  const txBytes = await tx.build({ client: grpcClient });
-  const sim = await grpcClient.simulateTransaction({ transaction: txBytes, include: { effects: true, events: true } });
-  const simRes = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
-  if (!simRes?.status?.success) {
-    throw new Error(`rebalance_range simulation failed: ${JSON.stringify(simRes?.status?.error)}`);
-  }
-  console.log('✅ collect_cetus_reward + rebalance_range dry-run PASSED!');
-  if (dryRun) return null;
-
-  const sig = await keypair.signTransaction(txBytes);
-  const execRes = await grpcClient.executeTransaction({
-    transaction: txBytes,
-    signatures: [sig.signature],
-    include: { effects: true, events: true }
-  });
-  const txRec = execRes.$kind === 'Transaction' ? execRes.Transaction : execRes.FailedTransaction;
-  if (!txRec?.status?.success) {
-    throw new Error(`rebalance_range execution failed: ${JSON.stringify(txRec?.status?.error)}`);
-  }
-  await grpcClient.waitForTransaction({ digest: txRec.digest });
-  console.log(`🚀 Rebalanced & re-hedged on live Mainnet! Digest: ${txRec.digest}`);
-  return { digest: txRec.digest };
+  return simulateAndMaybeExecute({ tx, label: `rebalance_range(${dex})`, gasBudget: 150_000_000, dryRun, keypair, grpcClient });
 }
 
 async function runPublish({ dryRun, sender, keypair, grpcClient }) {
@@ -366,7 +324,7 @@ async function runPublish({ dryRun, sender, keypair, grpcClient }) {
 
   const tx = new Transaction();
   tx.setSender(sender);
-  tx.setGasBudget(2_000_000_000);
+  tx.setGasBudget(2_500_000_000);
   const [upgradeCap] = tx.publish({ modules: compiled.modules, dependencies });
   tx.transferObjects([upgradeCap], tx.pure.address(sender));
 
@@ -434,18 +392,19 @@ async function runPublish({ dryRun, sender, keypair, grpcClient }) {
   return { packageId, upgradeCapId, digest: txRec.digest };
 }
 
-async function runCreateVault({ dryRun, sender, keypair, grpcClient, builder }) {
+async function runCreateVault({ dex, dryRun, sender, keypair, grpcClient, builder }) {
+  const isTurbos = dex === 'turbos';
   const maxTvlUsdc = Number(getArgValue('--max-tvl', '500'));
   const perfFeeBps = Number(getArgValue('--fee-bps', '1000'));
-  const cetusPoolId = getArgValue('--pool', CETUS_CONFIG.mainnet.pools.sui_usdc_005);
+  const poolId = getArgValue('--pool', isTurbos ? SUI_CONFIG.pools.turbos_sui_usdc : CETUS_CONFIG.mainnet.pools.sui_usdc_005);
 
-  console.log(`🏗️ Creating DnCetusVault<USDC, SUI> on pool ${cetusPoolId} (max TVL $${maxTvlUsdc}, fee ${perfFeeBps / 100}%)...`);
+  console.log(`🏗️ Creating ${isTurbos ? 'DnTurbosVault<USDC, SUI, FEE500BPS>' : 'DnCetusVault<USDC, SUI>'} on pool ${poolId} (max TVL $${maxTvlUsdc}, fee ${perfFeeBps / 100}%)...`);
   const tx = builder.buildCreateVaultTx({
     sender,
     maxTvlUsdc,
     performanceFeeBps: perfFeeBps,
     feeTreasury: SUI_CONFIG.feeTreasuryAddress,
-    cetusPoolId
+    ...(isTurbos ? { turbosPoolId: poolId } : { cetusPoolId: poolId })
   });
   tx.setGasBudget(100_000_000);
   const txBytes = await tx.build({ client: grpcClient });
@@ -454,7 +413,7 @@ async function runCreateVault({ dryRun, sender, keypair, grpcClient, builder }) 
   if (!simRes?.status?.success) {
     throw new Error(`create_vault simulation failed: ${JSON.stringify(simRes?.status?.error)}`);
   }
-  console.log('✅ create_vault dry-run PASSED!');
+  console.log(`✅ create_vault(${dex}) dry-run PASSED!`);
   if (dryRun) return null;
 
   const sig = await keypair.signTransaction(txBytes);
@@ -473,72 +432,61 @@ async function runCreateVault({ dryRun, sender, keypair, grpcClient, builder }) 
   let vaultId = null;
   let adminCapId = null;
   let operatorCapId = null;
+  const vaultMatch = isTurbos ? '::dn_turbos::DnTurbosVault<' : '::dn_cetus::DnCetusVault<';
   for (const [id, type] of Object.entries(objTypes)) {
-    if (type.includes('::dn_cetus::DnCetusVault<')) vaultId = id;
+    if (type.includes(vaultMatch)) vaultId = id;
     if (type.includes('::dn_core::DnAdminCap')) adminCapId = id;
     if (type.includes('::dn_core::DnOperatorCap')) operatorCapId = id;
   }
 
-  console.log(`🚀 DnCetusVault Created! Digest: ${txRec.digest}`);
-  console.log(`   DN_CETUS_VAULT_OBJECT_ID=${vaultId}`);
-  console.log(`   DN_CETUS_VAULT_ADMIN_CAP=${adminCapId}`);
-  console.log(`   DN_CETUS_VAULT_OPERATOR_CAP=${operatorCapId}`);
+  const prefix = isTurbos ? 'DN_TURBOS' : 'DN_CETUS';
+  console.log(`🚀 ${isTurbos ? 'DnTurbosVault' : 'DnCetusVault'} Created! Digest: ${txRec.digest}`);
+  console.log(`   ${prefix}_VAULT_OBJECT_ID=${vaultId}`);
+  console.log(`   ${prefix}_VAULT_ADMIN_CAP=${adminCapId}`);
+  console.log(`   ${prefix}_VAULT_OPERATOR_CAP=${operatorCapId}`);
 
   if (vaultId) {
+    process.env[`${prefix}_VAULT_OBJECT_ID`] = vaultId;
+    process.env[`${prefix}_POOL_ID`] = poolId;
+    if (adminCapId) process.env[`${prefix}_VAULT_ADMIN_CAP`] = adminCapId;
+    if (operatorCapId) process.env[`${prefix}_VAULT_OPERATOR_CAP`] = operatorCapId;
     upsertEnvVars({
-      DN_CETUS_VAULT_OBJECT_ID: vaultId,
-      DN_CETUS_POOL_ID: cetusPoolId,
-      ...(adminCapId ? { DN_CETUS_VAULT_ADMIN_CAP: adminCapId } : {}),
-      ...(operatorCapId ? { DN_CETUS_VAULT_OPERATOR_CAP: operatorCapId } : {})
+      [`${prefix}_VAULT_OBJECT_ID`]: vaultId,
+      [`${prefix}_POOL_ID`]: poolId,
+      ...(adminCapId ? { [`${prefix}_VAULT_ADMIN_CAP`]: adminCapId } : {}),
+      ...(operatorCapId ? { [`${prefix}_VAULT_OPERATOR_CAP`]: operatorCapId } : {})
     });
   }
   return { vaultId, adminCapId, operatorCapId, digest: txRec.digest };
 }
 
-async function runSeedVault({ dryRun, sender, keypair, grpcClient, cetusService, builder }) {
+async function runSeedVault({ dex, dryRun, sender, keypair, grpcClient, cetusService, turbosService, builder }) {
+  const isTurbos = dex === 'turbos';
   const seedUsdc = Number(getArgValue('--seed', '15'));
   const bandPct = Number(getArgValue('--band-pct', String(SUI_CONFIG.strategy.targetBandWidthPct || 10)));
-  const cfg = getDnVaultConfig();
+  const cfg = isTurbos ? getDnTurbosVaultConfig() : getDnVaultConfig();
   if (!cfg.vaultObjectId || !cfg.operatorCapId) {
-    throw new Error('DN_CETUS_VAULT_OBJECT_ID and DN_CETUS_VAULT_OPERATOR_CAP must be set in .env');
+    throw new Error(`DN ${dex.toUpperCase()} vaultObjectId and operatorCapId must be set in .env`);
   }
-  const pool = await cetusService.getPool(cfg.cetusPoolId);
-  const range = computeTargetTickRange(pool.currentPrice, bandPct, pool.tickSpacing || 10, 6, 9, false);
-  console.log(`🌱 Seeding DnCetusVault ${cfg.vaultObjectId} with $${seedUsdc} USDC at ±${bandPct}% ticks [${range.lowerTick}, ${range.upperTick}]...`);
+  const pool = isTurbos
+    ? await turbosService.getPool(cfg.turbosPoolId)
+    : await cetusService.getPool(cfg.cetusPoolId);
+  const range = isTurbos
+    ? computeTargetTickRange(pool.currentPrice, bandPct, pool.tickSpacing || 10, 9, 6, true)
+    : computeTargetTickRange(pool.currentPrice, bandPct, pool.tickSpacing || 10, 6, 9, false);
+  console.log(`🌱 Seeding ${isTurbos ? 'DnTurbosVault' : 'DnCetusVault'} ${cfg.vaultObjectId} with $${seedUsdc} USDC at ±${bandPct}% ticks [${range.lowerTick}, ${range.upperTick}]...`);
 
   const tx = await builder.buildOpenInitialPositionTx({
     sender,
     vaultId: cfg.vaultObjectId,
     operatorCapId: cfg.operatorCapId,
-    cetusPoolId: cfg.cetusPoolId,
+    ...(isTurbos ? { turbosPoolId: cfg.turbosPoolId, feeType: cfg.feeType } : { cetusPoolId: cfg.cetusPoolId }),
     lowerTick: range.lowerTick,
     upperTick: range.upperTick,
     seedUsdcAmount: seedUsdc,
     includePythVaa: hasFlag('--pyth-vaa')
   });
-  tx.setGasBudget(150_000_000);
-  const txBytes = await tx.build({ client: grpcClient });
-  const sim = await grpcClient.simulateTransaction({ transaction: txBytes, include: { effects: true, events: true } });
-  const simRes = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
-  if (!simRes?.status?.success) {
-    throw new Error(`open_initial_position simulation failed: ${JSON.stringify(simRes?.status?.error)}`);
-  }
-  console.log('✅ open_initial_position dry-run PASSED!');
-  if (dryRun) return null;
-
-  const sig = await keypair.signTransaction(txBytes);
-  const execRes = await grpcClient.executeTransaction({
-    transaction: txBytes,
-    signatures: [sig.signature],
-    include: { effects: true, events: true }
-  });
-  const txRec = execRes.$kind === 'Transaction' ? execRes.Transaction : execRes.FailedTransaction;
-  if (!txRec?.status?.success) {
-    throw new Error(`open_initial_position execution failed: ${JSON.stringify(txRec?.status?.error)}`);
-  }
-  await grpcClient.waitForTransaction({ digest: txRec.digest });
-  console.log(`🚀 Vault seeded & active on Mainnet! Digest: ${txRec.digest}`);
-  return { digest: txRec.digest };
+  return simulateAndMaybeExecute({ tx, label: `open_initial_position(${dex})`, gasBudget: 150_000_000, dryRun, keypair, grpcClient });
 }
 
 async function simulateAndMaybeExecute({ tx, label, gasBudget = 150_000_000, dryRun, keypair, grpcClient }) {
@@ -567,50 +515,50 @@ async function simulateAndMaybeExecute({ tx, label, gasBudget = 150_000_000, dry
   return { digest: txRec.digest, dryRun: false, events: txRec.events || [] };
 }
 
-async function runRehedge({ dryRun, sender, keypair, grpcClient, builder }) {
-  const cfg = getDnVaultConfig();
+async function runRehedge({ dex, dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = dex === 'turbos' ? getDnTurbosVaultConfig() : getDnVaultConfig();
   if (!cfg.vaultObjectId || !cfg.operatorCapId || !cfg.callPackageId) {
-    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_OPERATOR_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+    throw new Error(`DN ${dex.toUpperCase()} vaultObjectId, operatorCapId, and DN_VAULT_CALL_PACKAGE_ID must be set`);
   }
-  console.log(`⚖️ Building atomic rehedge_delta for ${cfg.vaultObjectId}...`);
+  console.log(`⚖️ Building atomic rehedge_delta(${dex}) for ${cfg.vaultObjectId}...`);
   const tx = await builder.buildRehedgeDeltaTx({
     operatorAddress: sender,
     vaultId: cfg.vaultObjectId,
     operatorCapId: cfg.operatorCapId,
-    cetusPoolId: cfg.cetusPoolId,
+    ...(dex === 'turbos' ? { turbosPoolId: cfg.turbosPoolId, feeType: cfg.feeType } : { cetusPoolId: cfg.cetusPoolId }),
     packageId: cfg.packageId,
     callPackageId: cfg.callPackageId,
     includePythVaa: hasFlag('--pyth-vaa')
   });
-  return simulateAndMaybeExecute({ tx, label: 'rehedge_delta', gasBudget: 150_000_000, dryRun, keypair, grpcClient });
+  return simulateAndMaybeExecute({ tx, label: `rehedge_delta(${dex})`, gasBudget: 150_000_000, dryRun, keypair, grpcClient });
 }
 
-async function runHarvest({ dryRun, sender, keypair, grpcClient, builder }) {
-  const cfg = getDnVaultConfig();
+async function runHarvest({ dex, dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = dex === 'turbos' ? getDnTurbosVaultConfig() : getDnVaultConfig();
   if (!cfg.vaultObjectId || !cfg.callPackageId) {
-    throw new Error('DN_CETUS_VAULT_OBJECT_ID and DN_VAULT_CALL_PACKAGE_ID must be set');
+    throw new Error(`DN ${dex.toUpperCase()} vaultObjectId and DN_VAULT_CALL_PACKAGE_ID must be set`);
   }
-  console.log(`🌾 Building permissionless harvest_and_supply_fees for ${cfg.vaultObjectId}...`);
+  console.log(`🌾 Building permissionless harvest_and_supply_fees(${dex}) for ${cfg.vaultObjectId}...`);
   const tx = builder.buildHarvestFeesTx({
     callerAddress: sender,
     vaultId: cfg.vaultObjectId,
-    cetusPoolId: cfg.cetusPoolId,
+    ...(dex === 'turbos' ? { turbosPoolId: cfg.turbosPoolId, feeType: cfg.feeType } : { cetusPoolId: cfg.cetusPoolId }),
     packageId: cfg.packageId,
     callPackageId: cfg.callPackageId
   });
-  return simulateAndMaybeExecute({ tx, label: 'harvest_and_supply_fees', gasBudget: 100_000_000, dryRun, keypair, grpcClient });
+  return simulateAndMaybeExecute({ tx, label: `harvest_and_supply_fees(${dex})`, gasBudget: 100_000_000, dryRun, keypair, grpcClient });
 }
 
-async function runSetMaxTvl({ dryRun, sender, keypair, grpcClient, builder }) {
-  const cfg = getDnVaultConfig();
+async function runSetMaxTvl({ dex, dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = dex === 'turbos' ? getDnTurbosVaultConfig() : getDnVaultConfig();
   if (!cfg.vaultObjectId || !cfg.adminCapId || !cfg.callPackageId) {
-    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_ADMIN_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+    throw new Error(`DN ${dex.toUpperCase()} vaultObjectId, adminCapId, and DN_VAULT_CALL_PACKAGE_ID must be set`);
   }
   const newCap = Number(getArgValue('--set-max-tvl', '0'));
   if (!Number.isFinite(newCap) || newCap <= 0) {
     throw new Error('Provide a positive USDC cap, e.g. --set-max-tvl 2500');
   }
-  console.log(`🏛️ Setting max_tvl_quote on ${cfg.vaultObjectId} to $${newCap} USDC...`);
+  console.log(`🏛️ Setting max_tvl_quote(${dex}) on ${cfg.vaultObjectId} to $${newCap} USDC...`);
   const tx = builder.buildSetMaxTvlTx({
     adminAddress: sender,
     vaultId: cfg.vaultObjectId,
@@ -619,15 +567,15 @@ async function runSetMaxTvl({ dryRun, sender, keypair, grpcClient, builder }) {
     packageId: cfg.packageId,
     callPackageId: cfg.callPackageId
   });
-  return simulateAndMaybeExecute({ tx, label: `set_max_tvl_quote($${newCap})`, gasBudget: 50_000_000, dryRun, keypair, grpcClient });
+  return simulateAndMaybeExecute({ tx, label: `set_max_tvl_quote(${dex}, $${newCap})`, gasBudget: 50_000_000, dryRun, keypair, grpcClient });
 }
 
-async function runSetPaused({ paused, dryRun, sender, keypair, grpcClient, builder }) {
-  const cfg = getDnVaultConfig();
+async function runSetPaused({ dex, paused, dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = dex === 'turbos' ? getDnTurbosVaultConfig() : getDnVaultConfig();
   if (!cfg.vaultObjectId || !cfg.adminCapId || !cfg.callPackageId) {
-    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_ADMIN_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+    throw new Error(`DN ${dex.toUpperCase()} vaultObjectId, adminCapId, and DN_VAULT_CALL_PACKAGE_ID must be set`);
   }
-  console.log(`⏸️ Setting paused=${paused} on ${cfg.vaultObjectId} (withdrawals always stay open)...`);
+  console.log(`⏸️ Setting paused=${paused} on ${dex} vault ${cfg.vaultObjectId} (withdrawals always stay open)...`);
   const tx = builder.buildSetPausedTx({
     adminAddress: sender,
     vaultId: cfg.vaultObjectId,
@@ -636,15 +584,15 @@ async function runSetPaused({ paused, dryRun, sender, keypair, grpcClient, build
     packageId: cfg.packageId,
     callPackageId: cfg.callPackageId
   });
-  return simulateAndMaybeExecute({ tx, label: `set_paused(${paused})`, gasBudget: 50_000_000, dryRun, keypair, grpcClient });
+  return simulateAndMaybeExecute({ tx, label: `set_paused(${dex}, ${paused})`, gasBudget: 50_000_000, dryRun, keypair, grpcClient });
 }
 
-async function runClaimFees({ dryRun, sender, keypair, grpcClient, builder }) {
-  const cfg = getDnVaultConfig();
+async function runClaimFees({ dex, dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = dex === 'turbos' ? getDnTurbosVaultConfig() : getDnVaultConfig();
   if (!cfg.vaultObjectId || !cfg.adminCapId || !cfg.callPackageId) {
-    throw new Error('DN_CETUS_VAULT_OBJECT_ID, DN_CETUS_VAULT_ADMIN_CAP, and DN_VAULT_CALL_PACKAGE_ID must be set');
+    throw new Error(`DN ${dex.toUpperCase()} vaultObjectId, adminCapId, and DN_VAULT_CALL_PACKAGE_ID must be set`);
   }
-  console.log(`💰 Claiming accrued protocol fees on ${cfg.vaultObjectId} to fee_treasury...`);
+  console.log(`💰 Claiming accrued protocol fees on ${dex} vault ${cfg.vaultObjectId} to fee_treasury...`);
   const tx = builder.buildClaimProtocolFeesTx({
     adminAddress: sender,
     vaultId: cfg.vaultObjectId,
@@ -652,10 +600,11 @@ async function runClaimFees({ dryRun, sender, keypair, grpcClient, builder }) {
     packageId: cfg.packageId,
     callPackageId: cfg.callPackageId
   });
-  return simulateAndMaybeExecute({ tx, label: 'claim_protocol_fees', gasBudget: 50_000_000, dryRun, keypair, grpcClient });
+  return simulateAndMaybeExecute({ tx, label: `claim_protocol_fees(${dex})`, gasBudget: 50_000_000, dryRun, keypair, grpcClient });
 }
 
 async function main() {
+  const dex = String(getArgValue('--dex', 'cetus')).toLowerCase() === 'turbos' ? 'turbos' : 'cetus';
   const doPublish = hasFlag('--publish');
   const doUpgrade = hasFlag('--upgrade');
   const doMigrate = hasFlag('--migrate');
@@ -681,8 +630,11 @@ async function main() {
   }
   const keypair = wallet.isConfigured() ? wallet.getKeypair() : null;
   const cetusService = new CetusService('mainnet');
+  const turbosService = new TurbosService('mainnet');
   const grpcClient = cetusService.getGrpcClient();
-  const builder = new DnVaultPtbBuilder({ cetusService, grpcClient });
+  const builder = dex === 'turbos'
+    ? new DnTurbosVaultPtbBuilder({ turbosService, grpcClient })
+    : new DnVaultPtbBuilder({ cetusService, grpcClient });
 
   if (doUpgrade) {
     await runUpgrade({ dryRun, sender, keypair, grpcClient });
@@ -690,34 +642,34 @@ async function main() {
     await runPublish({ dryRun, sender, keypair, grpcClient });
   }
   if (doMigrate) {
-    await runMigrate({ dryRun, sender, keypair, grpcClient, builder });
+    await runMigrate({ dex, dryRun, sender, keypair, grpcClient, builder });
   }
   if (doRebalance) {
-    await runRebalance({ dryRun, sender, keypair, grpcClient, builder });
+    await runRebalance({ dex, dryRun, sender, keypair, grpcClient, builder });
   }
   if (doRehedge) {
-    await runRehedge({ dryRun, sender, keypair, grpcClient, builder });
+    await runRehedge({ dex, dryRun, sender, keypair, grpcClient, builder });
   }
   if (doHarvest) {
-    await runHarvest({ dryRun, sender, keypair, grpcClient, builder });
+    await runHarvest({ dex, dryRun, sender, keypair, grpcClient, builder });
   }
   if (doSetMaxTvl) {
-    await runSetMaxTvl({ dryRun, sender, keypair, grpcClient, builder });
+    await runSetMaxTvl({ dex, dryRun, sender, keypair, grpcClient, builder });
   }
   if (doPause) {
-    await runSetPaused({ paused: true, dryRun, sender, keypair, grpcClient, builder });
+    await runSetPaused({ dex, paused: true, dryRun, sender, keypair, grpcClient, builder });
   }
   if (doUnpause) {
-    await runSetPaused({ paused: false, dryRun, sender, keypair, grpcClient, builder });
+    await runSetPaused({ dex, paused: false, dryRun, sender, keypair, grpcClient, builder });
   }
   if (doClaimFees) {
-    await runClaimFees({ dryRun, sender, keypair, grpcClient, builder });
+    await runClaimFees({ dex, dryRun, sender, keypair, grpcClient, builder });
   }
   if (doCreate) {
-    await runCreateVault({ dryRun, sender, keypair, grpcClient, builder });
+    await runCreateVault({ dex, dryRun, sender, keypair, grpcClient, builder });
   }
   if (doSeed) {
-    await runSeedVault({ dryRun, sender, keypair, grpcClient, cetusService, builder });
+    await runSeedVault({ dex, dryRun, sender, keypair, grpcClient, cetusService, turbosService, builder });
   }
 }
 

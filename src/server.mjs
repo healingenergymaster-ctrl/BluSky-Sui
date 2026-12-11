@@ -14,7 +14,14 @@ import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { fromBase64, toBase64 } from '@mysten/sui/utils';
-import { SUI_CONFIG, getVaultCatalog, getDnVaultCatalogEntry, resolveVaultConfig } from './config.mjs';
+import {
+  SUI_CONFIG,
+  getVaultCatalog,
+  getDnVaultCatalogEntry,
+  getDnTurbosVaultCatalogEntry,
+  getDnVaultCatalogEntries,
+  resolveVaultConfig
+} from './config.mjs';
 import { VaultApiService } from './dashboard/vaultApi.mjs';
 import { listAllOwnedVaultShares } from './services/vaultContract.mjs';
 import { TurbosService, fetchLiveSuiPrice } from './services/turbos.mjs';
@@ -22,6 +29,7 @@ import { defaultCetusService } from './services/cetus.mjs';
 import { CetusRebalancePtbBuilder } from './ptb/cetusRebalanceBuilder.mjs';
 import { TurbosRebalancePtbBuilder } from './ptb/rebalanceBuilder.mjs';
 import { DnVaultPtbBuilder, getDnVaultConfig } from './ptb/dnVaultBuilder.mjs';
+import { DnTurbosVaultPtbBuilder, getDnTurbosVaultConfig } from './ptb/dnTurbosVaultBuilder.mjs';
 import { defaultNaviService } from './services/navi.mjs';
 import { WalletManager } from './services/wallet.mjs';
 import { HedgingEngine } from './hedging/hedgingEngine.mjs';
@@ -45,6 +53,32 @@ const operatorAddress = operatorWallet.isConfigured() ? operatorWallet.getAddres
 const ptbBuilder = new CetusRebalancePtbBuilder(defaultCetusService);
 const turbosPtbBuilder = new TurbosRebalancePtbBuilder(turbosService);
 const dnVaultBuilder = new DnVaultPtbBuilder({ cetusService: defaultCetusService, naviService: defaultNaviService });
+const dnTurbosVaultBuilder = new DnTurbosVaultPtbBuilder({ turbosService, naviService: defaultNaviService });
+
+function resolveDnRuntime({ vaultId = null, dex = null, vaultKey = null } = {}) {
+  const turbosCfg = getDnTurbosVaultConfig();
+  const cetusCfg = getDnVaultConfig();
+  const reqIdLc = String(vaultId || '').toLowerCase();
+  const isTurbos = String(dex || '').toLowerCase() === 'turbos'
+    || String(vaultKey || '').toLowerCase() === 'dn_turbos005'
+    || (reqIdLc && turbosCfg.vaultObjectId && reqIdLc === turbosCfg.vaultObjectId.toLowerCase());
+  if (isTurbos) {
+    return {
+      dex: 'turbos',
+      vaultKey: 'dn_turbos005',
+      cfg: turbosCfg,
+      builder: dnTurbosVaultBuilder,
+      entry: getDnTurbosVaultCatalogEntry()
+    };
+  }
+  return {
+    dex: 'cetus',
+    vaultKey: 'dn_cetus005',
+    cfg: cetusCfg,
+    builder: dnVaultBuilder,
+    entry: getDnVaultCatalogEntry()
+  };
+}
 const pendingPreparedTxs = new Map();
 const PREPARED_TX_TTL_MS = 5 * 60 * 1000;
 const statusCache = new Map();
@@ -58,7 +92,7 @@ const DN_STATUS_FRESH_TTL_MS = 15_000;
 const DN_STATUS_STALE_TTL_MS = 90_000;
 const DN_COST_BASIS_TTL_MS = 60_000;
 
-async function fetchDnUserCostBasisUsd(userAddress, vaultId, packageId, userSharesNum) {
+async function fetchDnUserCostBasisUsd(userAddress, vaultId, packageId, userSharesNum, dex = 'cetus') {
   if (!userAddress || !vaultId || !packageId || !(userSharesNum > 0)) return null;
   const cacheKey = `${vaultId.toLowerCase()}:${userAddress.toLowerCase()}`;
   const cached = dnCostBasisCache.get(cacheKey);
@@ -66,8 +100,12 @@ async function fetchDnUserCostBasisUsd(userAddress, vaultId, packageId, userShar
     return cached.value;
   }
   try {
-    const depType = `${packageId}::dn_cetus::DnDepositEvent`;
-    const wdType = `${packageId}::dn_cetus::DnWithdrawEvent`;
+    const depType = dex === 'turbos'
+      ? `${packageId}::dn_turbos::DnTurbosDepositEvent`
+      : `${packageId}::dn_cetus::DnDepositEvent`;
+    const wdType = dex === 'turbos'
+      ? `${packageId}::dn_turbos::DnTurbosWithdrawEvent`
+      : `${packageId}::dn_cetus::DnWithdrawEvent`;
     const query = `
       query($user: SuiAddress!, $depType: String!, $wdType: String!) {
         deposits: events(filter: { sender: $user, type: $depType }, last: 50) {
@@ -175,10 +213,11 @@ async function getOperatorGasTelemetry(monitorDn = null) {
   }
 }
 
-async function getLiveDnStatus(address = null, requestedVaultId = null, forceFresh = false) {
-  const cfg = getDnVaultConfig();
+async function getLiveDnStatus(address = null, requestedVaultId = null, forceFresh = false, requestedDex = null) {
+  const runtime = resolveDnRuntime({ vaultId: requestedVaultId, dex: requestedDex });
+  const cfg = runtime.cfg;
   const vaultId = requestedVaultId || cfg.vaultObjectId || '';
-  const cacheKey = `${vaultId.toLowerCase()}:${(address || '').toLowerCase()}`;
+  const cacheKey = `${runtime.dex}:${vaultId.toLowerCase()}:${(address || '').toLowerCase()}`;
   const now = Date.now();
   const cached = dnStatusCache.get(cacheKey);
   const ageMs = cached ? now - cached.ts : Infinity;
@@ -190,7 +229,10 @@ async function getLiveDnStatus(address = null, requestedVaultId = null, forceFre
   const startRefresh = () => {
     if (dnStatusInflight.has(cacheKey)) return dnStatusInflight.get(cacheKey);
     const p = (async () => {
-      const monitorDn = readMonitorStatus()?.dnVault || null;
+      const monitorRaw = readMonitorStatus();
+      const monitorDn = monitorRaw?.dnVaults?.[runtime.vaultKey]
+        || (runtime.dex === 'cetus' ? monitorRaw?.dnVault : null)
+        || null;
       const keeper = monitorDn
         ? {
             actionTaken: monitorDn.actionTaken || 'HOLD',
@@ -202,28 +244,32 @@ async function getLiveDnStatus(address = null, requestedVaultId = null, forceFre
             checkedAt: monitorDn.checkedAt || null
           }
         : null;
-      const operatorGas = await getOperatorGasTelemetry(monitorDn);
+      const operatorGas = await getOperatorGasTelemetry(monitorDn || monitorRaw?.dnVault || null);
 
       const naviRates = await defaultNaviService.fetchLivePoolRates();
       if (!vaultId || !cfg.packageId) {
         return {
           success: true,
           deployed: false,
+          dex: runtime.dex,
+          vaultKey: runtime.vaultKey,
           mode: 'DELTA_NEUTRAL_NAVI',
           network: SUI_CONFIG.network,
-          message: 'blusky_dn_vault is ready for Mainnet deployment (DN_CETUS_VAULT_OBJECT_ID not set yet)',
+          message: runtime.dex === 'turbos'
+            ? 'blusky_dn_vault::dn_turbos is ready for Mainnet deployment (DN_TURBOS_VAULT_OBJECT_ID not set yet)'
+            : 'blusky_dn_vault is ready for Mainnet deployment (DN_CETUS_VAULT_OBJECT_ID not set yet)',
           naviRates,
-          cetusPoolId: cfg.cetusPoolId,
+          poolId: runtime.dex === 'turbos' ? cfg.turbosPoolId : cfg.cetusPoolId,
           keeper,
           operatorGas,
           timestamp: new Date().toISOString()
         };
       }
 
-      const snapshot = await dnVaultBuilder.getVaultSnapshot(vaultId);
+      const snapshot = await runtime.builder.getVaultSnapshot(vaultId);
       let userPosition = null;
       if (address && snapshot) {
-        const shares = await dnVaultBuilder.listUserShares(address, vaultId);
+        const shares = await runtime.builder.listUserShares(address, vaultId);
         const totalUserShares = shares.reduce((acc, s) => acc + BigInt(s.shares), 0n);
         const totalShares = BigInt(snapshot.totalShares || '0');
         const equityUsd = totalShares > 0n ? (Number(totalUserShares) / Number(totalShares)) * snapshot.navUsd : 0;
@@ -237,6 +283,8 @@ async function getLiveDnStatus(address = null, requestedVaultId = null, forceFre
       return {
         success: true,
         deployed: true,
+        dex: runtime.dex,
+        vaultKey: runtime.vaultKey,
         network: SUI_CONFIG.network,
         snapshot,
         userPosition,
@@ -288,16 +336,16 @@ function computeDnVaultApyBreakdown(dnSnap, cetusMetrics = null) {
   };
 }
 
-function buildDnAvailableVaultEntry(dnEntry, dnData, cetusMetrics = null) {
+function buildDnAvailableVaultEntry(dnEntry, dnData, poolMetrics = null) {
   if (!dnEntry) return null;
   const snap = dnData?.snapshot || null;
-  const apy = computeDnVaultApyBreakdown(snap, cetusMetrics);
+  const apy = computeDnVaultApyBreakdown(snap, poolMetrics);
   return {
     key: dnEntry.key,
     label: dnEntry.label,
     shortLabel: dnEntry.shortLabel,
-    dex: 'cetus',
-    dexName: 'NAVI + Cetus',
+    dex: dnEntry.dex || 'cetus',
+    dexName: dnEntry.dexName || (dnEntry.dex === 'turbos' ? 'NAVI + Turbos' : 'NAVI + Cetus'),
     feeTier: dnEntry.feeTier,
     objectId: dnEntry.objectId,
     poolId: dnEntry.poolId,
@@ -309,14 +357,21 @@ function buildDnAvailableVaultEntry(dnEntry, dnData, cetusMetrics = null) {
   };
 }
 
-async function buildDnVaultDashboardState(userAddress = null, bypassCache = false) {
-  const dnEntry = getDnVaultCatalogEntry();
+async function buildDnVaultDashboardState(userAddress = null, bypassCache = false, selectedDnEntry = null) {
+  const dnEntries = getDnVaultCatalogEntries();
+  const dnEntry = selectedDnEntry || getDnVaultCatalogEntry() || dnEntries[0];
   if (!dnEntry) throw new Error('On-chain Delta-Neutral vault is not configured');
 
-  const [dnData, cetusAnalysis, turbosApr] = await Promise.all([
-    getLiveDnStatus(userAddress, dnEntry.objectId, bypassCache),
+  const isTurbosDn = dnEntry.dex === 'turbos';
+  const otherDnEntry = dnEntries.find((e) => e.key !== dnEntry.key) || null;
+  const cetusPoolIdForApr = SUI_CONFIG.dnVault?.cetusPoolId || SUI_CONFIG.pools.cetus_sui_usdc_tight;
+  const turbosPoolIdForApr = SUI_CONFIG.dnVault?.turbosPoolId || SUI_CONFIG.pools.turbos_sui_usdc;
+
+  const [dnData, otherDnData, cetusAnalysis, turbosApr] = await Promise.all([
+    getLiveDnStatus(userAddress, dnEntry.objectId, bypassCache, dnEntry.dex),
+    otherDnEntry ? getLiveDnStatus(null, otherDnEntry.objectId, false, otherDnEntry.dex).catch(() => null) : Promise.resolve(null),
     defaultCetusService.analyzePosition(
-      dnEntry.poolId,
+      cetusPoolIdForApr,
       74260,
       76270,
       '0x_dn_cetus_active_position',
@@ -324,38 +379,63 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
       { skipFees: true }
     ).catch(() => null),
     turbosService.getDynamicApr(SUI_CONFIG.strategy.targetBandWidthPct || 10, true, {
-      poolId: SUI_CONFIG.pools.turbos_sui_usdc
+      poolId: turbosPoolIdForApr
     }).catch(() => ({ grossApr: 0, feeApr: 0, rewardApr: 0 }))
   ]);
 
   const snap = dnData?.snapshot;
-  if (!snap) throw new Error('Unable to read live DnCetusVault snapshot');
+  if (!snap) throw new Error(`Unable to read live ${isTurbosDn ? 'DnTurbosVault' : 'DnCetusVault'} snapshot`);
 
   const livePrice = snap.currentPrice || cetusAnalysis?.pool?.currentPrice || await fetchLiveSuiPrice();
   const simPrice = resolveScenarioPrice(livePrice, currentScenario);
   const posLowerTick = snap.lowerTick;
   const posUpperTick = snap.upperTick;
 
-  // Re-evaluate Cetus active-tick APR on the DN vault's exact active tick band
-  const dnCetusAnalysis = await defaultCetusService.analyzePosition(
-    snap.cetusPoolId || dnEntry.poolId,
-    posLowerTick,
-    posUpperTick,
-    snap.positionId || '0x_dn_cetus_active_position',
-    simPrice,
-    { pool: snap.pool || cetusAnalysis?.pool || null, skipFees: true }
-  ).catch(() => cetusAnalysis);
+  let activePoolMetrics = {};
+  let activeRangeMetricsFallback = null;
+  if (isTurbosDn) {
+    const tRange = snap.rangeMetrics || null;
+    const tApr = await turbosService.getDynamicApr(SUI_CONFIG.strategy.targetBandWidthPct || 10, Boolean(tRange?.inRange ?? true), {
+      poolId: snap.turbosPoolId || dnEntry.poolId,
+      lowerPrice: tRange?.priceLower || 0,
+      upperPrice: tRange?.priceUpper || 0
+    }).catch(() => turbosApr);
+    activePoolMetrics = {
+      ...tApr,
+      volume24hUsd: tApr?.volume24hUsd || 0,
+      liquidityUsd: tApr?.liquidityUsd || 0,
+      concentrationMultiplier: tApr?.concentrationMultiplier || 1.0
+    };
+  } else {
+    const dnCetusAnalysis = await defaultCetusService.analyzePosition(
+      snap.cetusPoolId || dnEntry.poolId,
+      posLowerTick,
+      posUpperTick,
+      snap.positionId || '0x_dn_cetus_active_position',
+      simPrice,
+      { pool: snap.pool || cetusAnalysis?.pool || null, skipFees: true }
+    ).catch(() => cetusAnalysis);
+    activePoolMetrics = dnCetusAnalysis?.metrics || cetusAnalysis?.metrics || {};
+    activeRangeMetricsFallback = dnCetusAnalysis?.rangeMetrics || null;
+  }
 
-  const cetusMetrics = dnCetusAnalysis?.metrics || cetusAnalysis?.metrics || {};
-  const apy = computeDnVaultApyBreakdown(snap, cetusMetrics);
+  const cetusMetrics = isTurbosDn ? (cetusAnalysis?.metrics || {}) : activePoolMetrics;
+  const turbosMetrics = isTurbosDn ? activePoolMetrics : (turbosApr || {});
+  const apy = computeDnVaultApyBreakdown(snap, activePoolMetrics);
   const catalog = getVaultCatalog();
   const cetus005Gross = cetusMetrics.grossApr ?? 0;
   const cetus005Net = Math.round(cetus005Gross * 0.9 * 10) / 10;
-  const turbos005Gross = turbosApr?.grossApr ?? 0;
+  const turbos005Gross = turbosMetrics.grossApr ?? 0;
   const turbos005Net = Math.round(turbos005Gross * 0.9 * 10) / 10;
 
+  const dnBarEntries = dnEntries.map((entry) => {
+    const entryData = entry.key === dnEntry.key ? dnData : otherDnData;
+    const entryMetrics = entry.dex === 'turbos' ? turbosMetrics : cetusMetrics;
+    return buildDnAvailableVaultEntry(entry, entryData, entryMetrics);
+  }).filter(Boolean);
+
   const availableVaults = [
-    buildDnAvailableVaultEntry(dnEntry, dnData, cetusMetrics),
+    ...dnBarEntries,
     {
       key: 'cetus005',
       label: catalog.cetus005.label,
@@ -398,7 +478,7 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
     const equityUsd = uPos ? Number(uPos.equityUsd || 0) : 0;
     const hasPos = userSharesNum > 0;
     const liveCostBasisUsd = hasPos
-      ? await fetchDnUserCostBasisUsd(userAddress, snap.vaultId, snap.packageId, userSharesNum)
+      ? await fetchDnUserCostBasisUsd(userAddress, snap.vaultId, snap.packageId, userSharesNum, dnEntry.dex)
       : null;
     const initialDepositUsd = hasPos ? (liveCostBasisUsd !== null ? liveCostBasisUsd : equityUsd) : 0;
     const pnlUsd = hasPos ? Math.round((equityUsd - initialDepositUsd) * 10000) / 10000 : 0;
@@ -419,11 +499,11 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
 
   const monitorStatus = readMonitorStatus();
   const dnRecentEvents = [
-    ...vaultApi.historicalEvents.filter((e) => e.vaultKey === 'dn_cetus005').slice(0, 5),
+    ...vaultApi.historicalEvents.filter((e) => e.vaultKey === dnEntry.key).slice(0, 5),
     {
       id: `dn_vault_live_${snap.positionId || snap.vaultId}`,
       type: 'VAULT_LIVE',
-      vaultKey: 'dn_cetus005',
+      vaultKey: dnEntry.key,
       vaultId: snap.vaultId,
       positionNftId: snap.positionId,
       lowerTick: snap.lowerTick,
@@ -436,9 +516,15 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
   ];
 
   const accruedFeesUsd = Math.round(((snap.legs.accruedFeeUsdc || 0) + (snap.legs.accruedFeeSui || 0) * livePrice) * 10000) / 10000;
-  const rangeMetrics = snap.rangeMetrics || dnCetusAnalysis?.rangeMetrics || {};
+  const rangeMetrics = snap.rangeMetrics || activeRangeMetricsFallback || {};
   const targetLower = Math.round(simPrice * (1 - (SUI_CONFIG.strategy.targetBandWidthPct || 10) / 100) * 10000) / 10000;
   const targetUpper = Math.round(simPrice * (1 + (SUI_CONFIG.strategy.targetBandWidthPct || 10) / 100) * 10000) / 10000;
+  const activePoolId = isTurbosDn ? (snap.turbosPoolId || dnEntry.poolId) : (snap.cetusPoolId || dnEntry.poolId);
+  const dexDisplayLong = isTurbosDn ? 'NAVI + Turbos Finance' : 'NAVI + Cetus Protocol';
+  const dexDisplayShort = isTurbosDn ? 'NAVI + Turbos' : 'NAVI + Cetus';
+  const vaultTitle = isTurbosDn
+    ? 'BluSky Delta-Neutral Vault (NAVI + Turbos 0.05%)'
+    : 'BluSky Delta-Neutral Vault (NAVI + Cetus 0.05%)';
 
   return {
     scenario: currentScenario,
@@ -449,10 +535,10 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
     currentPrice: simPrice,
     monitor: monitorStatus,
     clmm: {
-      dex: 'NAVI + Cetus Protocol',
-      vaultKey: 'dn_cetus005',
+      dex: dexDisplayLong,
+      vaultKey: dnEntry.key,
       feeTier: '0.05%',
-      poolId: snap.cetusPoolId,
+      poolId: activePoolId,
       positionNftId: snap.positionId || 'None',
       lowerTick: snap.lowerTick,
       upperTick: snap.upperTick,
@@ -471,9 +557,9 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
       shouldRebalance: Boolean(snap.actions?.shouldRebalance),
       rebalanceAction: snap.actions?.shouldRebalance ? 'REBALANCE_PENDING' : 'HOLDING',
       targetNewBand: snap.actions?.shouldRebalance ? { lower: targetLower, upper: targetUpper } : null,
-      volume24hUsd: cetusMetrics.volume24hUsd || 0,
-      poolLiquidityUsd: cetusMetrics.liquidityUsd || 0,
-      concentrationMultiplier: cetusMetrics.concentrationMultiplier || 1.0
+      volume24hUsd: activePoolMetrics.volume24hUsd || 0,
+      poolLiquidityUsd: activePoolMetrics.liquidityUsd || 0,
+      concentrationMultiplier: activePoolMetrics.concentrationMultiplier || 1.0
     },
     hedging: {
       enabled: true,
@@ -493,20 +579,20 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
       netApy: apy.netInvestorApy
     },
     vault: {
-      vaultKey: 'dn_cetus005',
+      vaultKey: dnEntry.key,
       isDeltaNeutral: true,
-      dex: 'cetus',
-      dexName: 'NAVI + Cetus',
+      dex: dnEntry.dex,
+      dexName: dexDisplayShort,
       feeTier: '0.05%',
-      poolId: snap.cetusPoolId,
+      poolId: activePoolId,
       availableVaults,
       isLiveVault: true,
       vaultId: snap.vaultId,
       packageId: snap.packageId,
       callPackageId: dnEntry.callPackageId,
-      vaultName: 'BluSky Delta-Neutral Vault (NAVI + Cetus 0.05%)',
+      vaultName: vaultTitle,
       underlyingPair: 'Circle USDC (100% Pure USDC In/Out)',
-      strategyType: '100% On-Chain Delta-Neutral (NAVI Borrow Hedge + Cetus 0.05%)',
+      strategyType: `100% On-Chain Delta-Neutral (NAVI Borrow Hedge + ${isTurbosDn ? 'Turbos' : 'Cetus'} 0.05%)`,
       tvlUsd: snap.navUsd,
       maxTvlUsdc: snap.maxTvlUsdc,
       sharePriceUsd: snap.navPerShareUsd,
@@ -544,7 +630,7 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
         feeTreasuryAddress: SUI_CONFIG.feeTreasuryAddress
       },
       dualDexRouting: {
-        primaryDex: 'NAVI + Cetus Protocol',
+        primaryDex: dexDisplayLong,
         cetusGrossApr: `${cetus005Gross}%`,
         turbosGrossApr: `${turbos005Gross}%`,
         spreadPct: `${Math.round((cetus005Gross - turbos005Gross) * 10) / 10}%`
@@ -864,20 +950,18 @@ function resolveScenarioPrice(livePrice, scenario) {
 }
 
 async function getLiveState(userAddress = null, vaultKey = null, bypassCache = false) {
-  const dnEntry = getDnVaultCatalogEntry();
-  const isDnSelected = Boolean(
-    dnEntry
-    && vaultKey
-    && (vaultKey === dnEntry.key || String(vaultKey).toLowerCase() === dnEntry.objectId.toLowerCase())
-  );
-  if (isDnSelected) {
-    const dnCacheKey = `dn_cetus005:${String(userAddress || '').toLowerCase()}:${currentScenario}`;
+  const dnEntries = getDnVaultCatalogEntries();
+  const matchedDnEntry = vaultKey
+    ? dnEntries.find((e) => e.key === vaultKey || String(vaultKey).toLowerCase() === e.objectId.toLowerCase())
+    : null;
+  if (matchedDnEntry) {
+    const dnCacheKey = `${matchedDnEntry.key}:${String(userAddress || '').toLowerCase()}:${currentScenario}`;
     const cachedDn = !bypassCache ? statusCache.get(dnCacheKey) : null;
     const dnAgeMs = cachedDn ? (Date.now() - cachedDn.ts) : Infinity;
     if (cachedDn && dnAgeMs < STATUS_FRESH_TTL_MS) return cachedDn.data;
     const refreshDn = () => {
       if (statusInflight.has(dnCacheKey)) return statusInflight.get(dnCacheKey);
-      const p = buildDnVaultDashboardState(userAddress, bypassCache);
+      const p = buildDnVaultDashboardState(userAddress, bypassCache, matchedDnEntry);
       statusInflight.set(dnCacheKey, p);
       p.then((data) => {
         statusCache.set(dnCacheKey, { data, ts: Date.now() });
@@ -1003,14 +1087,20 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
     hedgingEnabled: hedgingActive
   });
 
-  // Prepend the live On-Chain NAVI + Cetus Delta-Neutral vault into the top vault selector bar
-  if (dnEntry && Array.isArray(vaultSummary.availableVaults)) {
+  // Prepend all live On-Chain Delta-Neutral vaults (NAVI + Cetus / Turbos) into the top vault selector bar
+  if (dnEntries.length > 0 && Array.isArray(vaultSummary.availableVaults)) {
     try {
-      const dnDataForBar = await getLiveDnStatus(null, dnEntry.objectId, false);
-      const cetusPoolMetrics = vaultSummary.dexPools?.cetus005 || vaultSummary.dexPools?.cetus || null;
-      const dnBarEntry = buildDnAvailableVaultEntry(dnEntry, dnDataForBar, cetusPoolMetrics);
-      if (dnBarEntry && !vaultSummary.availableVaults.some((v) => v.key === dnBarEntry.key)) {
-        vaultSummary.availableVaults.unshift(dnBarEntry);
+      const dnBarItems = await Promise.all(dnEntries.map(async (entry) => {
+        const dnDataForBar = await getLiveDnStatus(null, entry.objectId, false, entry.dex).catch(() => null);
+        const poolMetrics = entry.dex === 'turbos'
+          ? (vaultSummary.dexPools?.turbos005 || vaultSummary.dexPools?.turbos || null)
+          : (vaultSummary.dexPools?.cetus005 || vaultSummary.dexPools?.cetus || null);
+        return buildDnAvailableVaultEntry(entry, dnDataForBar, poolMetrics);
+      }));
+      for (const dnBarEntry of dnBarItems.reverse()) {
+        if (dnBarEntry && !vaultSummary.availableVaults.some((v) => v.key === dnBarEntry.key)) {
+          vaultSummary.availableVaults.unshift(dnBarEntry);
+        }
       }
     } catch {}
   }
@@ -1228,13 +1318,14 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  // --- 100% On-Chain Delta-Neutral Vault (Cetus CLMM + NAVI Protocol) API ---
+  // --- 100% On-Chain Delta-Neutral Vaults (Cetus + Turbos CLMM + NAVI Protocol) API ---
   if (pathname === '/api/dn/status' && req.method === 'GET') {
     try {
       const address = reqUrl.searchParams.get('address');
       const vaultId = reqUrl.searchParams.get('vaultId');
+      const dexParam = reqUrl.searchParams.get('dex') || (reqUrl.searchParams.get('vault') === 'dn_turbos005' ? 'turbos' : null);
       const fresh = reqUrl.searchParams.get('fresh') === '1';
-      const data = await getLiveDnStatus(address, vaultId, fresh);
+      const data = await getLiveDnStatus(address, vaultId, fresh, dexParam);
       sendJson(res, 200, data);
     } catch (err) {
       sendJson(res, 500, { success: false, error: err.message });
@@ -1247,9 +1338,14 @@ const server = http.createServer(async (req, res) => {
       const payload = await readJsonBody(req);
       const userAddress = payload.userAddress || payload.address;
       const amountUsdc = parseFloat(payload.amountUsdc || payload.amount || 0);
-      const vaultId = payload.vaultId || getDnVaultConfig().vaultObjectId;
+      const runtime = resolveDnRuntime({
+        vaultId: payload.vaultId,
+        dex: payload.dex,
+        vaultKey: payload.vaultKey || payload.vault
+      });
+      const vaultId = payload.vaultId || runtime.cfg.vaultObjectId;
       if (!userAddress) throw new Error('Missing userAddress');
-      const ptbResult = await dnVaultBuilder.buildDepositUsdcTx({
+      const ptbResult = await runtime.builder.buildDepositUsdcTx({
         userAddress,
         vaultId,
         amountUsdc,
@@ -1262,7 +1358,7 @@ const server = http.createServer(async (req, res) => {
         userAddress,
         gasPriorityMultiplier: payload.gasPriorityMultiplier
       });
-      console.log(`🔧 [DN Cetus+NAVI Deposit Prepare] user=${userAddress.slice(0, 8)}... amountUsdc=${amountUsdc}`);
+      console.log(`🔧 [DN ${runtime.dex.toUpperCase()}+NAVI Deposit Prepare] user=${userAddress.slice(0, 8)}... amountUsdc=${amountUsdc}`);
       sendJson(res, 200, response);
     } catch (err) {
       console.error('❌ [DN Deposit Prepare Error]', err.message);
@@ -1281,21 +1377,24 @@ const server = http.createServer(async (req, res) => {
         userAddress,
         expectedAction: 'dn_deposit'
       });
-      const depEvt = result.events?.find((e) => e.type?.includes('::dn_cetus::DnDepositEvent'))?.json;
+      const depEvtObj = result.events?.find((e) => e.type?.includes('::dn_cetus::DnDepositEvent') || e.type?.includes('::dn_turbos::DnTurbosDepositEvent'));
+      const depEvt = depEvtObj?.json;
+      const isTurbosEvt = Boolean(depEvtObj?.type?.includes('::dn_turbos::') || result.summary?.dex === 'turbos');
+      const evtVaultKey = result.summary?.vaultKey || (isTurbosEvt ? 'dn_turbos005' : 'dn_cetus005');
       const displayAddr = userAddress.length > 10 ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : userAddress;
       const amtUsd = depEvt?.deposit_quote_raw !== undefined ? Number(depEvt.deposit_quote_raw) / 1e6 : (result.summary?.depositUsdc || 0);
       const sharesMinted = depEvt?.shares_minted || result.summary?.estSharesOut || 0;
       vaultApi.historicalEvents.unshift({
         id: result.digest || `dn_dep_${Date.now()}`,
         type: 'DEPOSIT',
-        vaultKey: 'dn_cetus005',
+        vaultKey: evtVaultKey,
         user: displayAddr,
         amountUsd: Math.round(amtUsd * 100) / 100,
         sharesMinted,
         digest: result.digest,
         timestamp: new Date().toISOString()
       });
-      console.log(`✅ [DN Live Deposit] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
+      console.log(`✅ [DN Live Deposit ${evtVaultKey}] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
       dnStatusCache.clear();
       dnCostBasisCache.clear();
       statusCache.clear();
@@ -1311,9 +1410,14 @@ const server = http.createServer(async (req, res) => {
     try {
       const payload = await readJsonBody(req);
       const userAddress = payload.userAddress || payload.address;
-      const vaultId = payload.vaultId || getDnVaultConfig().vaultObjectId;
+      const runtime = resolveDnRuntime({
+        vaultId: payload.vaultId,
+        dex: payload.dex,
+        vaultKey: payload.vaultKey || payload.vault
+      });
+      const vaultId = payload.vaultId || runtime.cfg.vaultObjectId;
       if (!userAddress) throw new Error('Missing userAddress');
-      const ptbResult = await dnVaultBuilder.buildWithdrawUsdcTx({
+      const ptbResult = await runtime.builder.buildWithdrawUsdcTx({
         userAddress,
         vaultId,
         sharePct: payload.sharePct ?? 100,
@@ -1327,7 +1431,7 @@ const server = http.createServer(async (req, res) => {
         userAddress,
         gasPriorityMultiplier: payload.gasPriorityMultiplier
       });
-      console.log(`🔧 [DN Cetus+NAVI Withdraw Prepare] user=${userAddress.slice(0, 8)}... estUsdc=${response.summary.estUsdcOut}`);
+      console.log(`🔧 [DN ${runtime.dex.toUpperCase()}+NAVI Withdraw Prepare] user=${userAddress.slice(0, 8)}... estUsdc=${response.summary.estUsdcOut}`);
       sendJson(res, 200, response);
     } catch (err) {
       console.error('❌ [DN Withdraw Prepare Error]', err.message);
@@ -1346,21 +1450,24 @@ const server = http.createServer(async (req, res) => {
         userAddress,
         expectedAction: 'dn_withdraw'
       });
-      const wdEvt = result.events?.find((e) => e.type?.includes('::dn_cetus::DnWithdrawEvent'))?.json;
+      const wdEvtObj = result.events?.find((e) => e.type?.includes('::dn_cetus::DnWithdrawEvent') || e.type?.includes('::dn_turbos::DnTurbosWithdrawEvent'));
+      const wdEvt = wdEvtObj?.json;
+      const isTurbosEvt = Boolean(wdEvtObj?.type?.includes('::dn_turbos::') || result.summary?.dex === 'turbos');
+      const evtVaultKey = result.summary?.vaultKey || (isTurbosEvt ? 'dn_turbos005' : 'dn_cetus005');
       const displayAddr = userAddress.length > 10 ? `${userAddress.slice(0, 6)}...${userAddress.slice(-4)}` : userAddress;
       const usdcOut = wdEvt?.usdc_returned_raw !== undefined ? Number(wdEvt.usdc_returned_raw) / 1e6 : (result.summary?.estUsdcOut || 0);
       const sharesBurned = wdEvt?.shares_burned || result.summary?.sharesBurned || 0;
       vaultApi.historicalEvents.unshift({
         id: result.digest || `dn_wd_${Date.now()}`,
         type: 'WITHDRAW',
-        vaultKey: 'dn_cetus005',
+        vaultKey: evtVaultKey,
         user: displayAddr,
         amountUsd: Math.round(usdcOut * 100) / 100,
         sharesBurned,
         digest: result.digest,
         timestamp: new Date().toISOString()
       });
-      console.log(`✅ [DN Live Withdraw] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
+      console.log(`✅ [DN Live Withdraw ${evtVaultKey}] user=${userAddress.slice(0, 8)}... digest=${result.digest}`);
       dnStatusCache.clear();
       dnCostBasisCache.clear();
       statusCache.clear();
@@ -1717,10 +1824,9 @@ server.listen(PORT, () => {
         getLiveState(operatorAddress, v.key).catch(() => {});
       }
     });
-    const dnCfg = getDnVaultConfig();
-    if (dnCfg.vaultObjectId && dnCfg.packageId) {
-      getLiveDnStatus(null, dnCfg.vaultObjectId).catch(() => {});
-      getLiveState(operatorAddress, 'dn_cetus005').catch(() => {});
+    for (const entry of getDnVaultCatalogEntries()) {
+      getLiveDnStatus(null, entry.objectId, false, entry.dex).catch(() => {});
+      getLiveState(operatorAddress, entry.key).catch(() => {});
     }
   }, 400);
 });

@@ -22,11 +22,17 @@ use_environment = "mainnet"
 manifest_digest = "CCBB2DE961DACC94644C65D54E808DEF86BC7E9C42A494D5250CC5F99392E069"
 deps = { MoveStdlib = "MoveStdlib", Sui = "Sui" }
 
+[pinned.mainnet.TurbosCLMM]
+source = { local = 'vendor\turbos_clmm' }
+use_environment = "mainnet"
+manifest_digest = "E41BBD67BE8940D26C79D78B028477EF5B33BA217A1282C78ACB344CF8A5ECF6"
+deps = { std = "MoveStdlib", sui = "Sui" }
+
 [pinned.mainnet.blusky_dn_vault]
 source = { root = true }
 use_environment = "mainnet"
-manifest_digest = "F227B3ECA8339C70378F08E16441D388D9C74D29C0453A4488615D30E89C8941"
-deps = { SuiSystem = "SuiSystem", cetusclmm = "cetusclmm", lending_core = "lending_core", oracle = "oracle" }
+manifest_digest = "60F4B485461A0B41930081A1516A03CAD9FCAF525ACB1C05D04E8576C8470742"
+deps = { SuiSystem = "SuiSystem", cetusclmm = "cetusclmm", lending_core = "lending_core", oracle = "oracle", turbos_clmm = "TurbosCLMM" }
 
 [pinned.mainnet.cetusclmm]
 source = { local = 'vendor\cetus_clmm' }

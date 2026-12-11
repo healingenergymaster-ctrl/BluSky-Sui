@@ -891,22 +891,21 @@ module blusky_dn_vault::dn_cetus {
             } else {
                 balance::destroy_zero(idle_q);
             };
-            // Step 3: Borrow remaining delta SUI from NAVI, sell for USDC, and supply USDC as NAVI collateral
+            // Step 3: Flash-swap BaseCoin -> QuoteCoin so USDC collateral is supplied to NAVI FIRST
+            // (eliminates transient LTV spikes), then borrow exact pay_b SUI and repay the flash swap.
             let need_borrow = excess_b - sell_idle;
             if (need_borrow > 0) {
-                let borrowed_b = dn_core::navi_borrow_base(
-                    &vault.core,
-                    clock,
-                    navi_price_oracle,
-                    navi_storage,
-                    navi_base_pool,
-                    navi_inc_v2,
-                    navi_inc_v3,
-                    system_state,
+                let (proceeds_q, out_b_zero, flash_receipt) = cetus_pool::flash_swap(
+                    cetus_config,
+                    cetus_pool,
+                    false, // b2a: BaseCoin -> QuoteCoin
+                    true,  // exact input = need_borrow
                     need_borrow,
-                    ctx,
+                    MAX_SQRT_PRICE_X64,
+                    clock,
                 );
-                let proceeds_q = swap_exact_base_to_quote(cetus_config, cetus_pool, borrowed_b, clock);
+                balance::destroy_zero(out_b_zero);
+                let pay_b = cetus_pool::swap_pay_amount(&flash_receipt);
                 dn_core::navi_deposit_quote(
                     &vault.core,
                     clock,
@@ -916,6 +915,25 @@ module blusky_dn_vault::dn_cetus {
                     navi_inc_v3,
                     proceeds_q,
                     ctx,
+                );
+                let borrowed_b = dn_core::navi_borrow_base(
+                    &vault.core,
+                    clock,
+                    navi_price_oracle,
+                    navi_storage,
+                    navi_base_pool,
+                    navi_inc_v2,
+                    navi_inc_v3,
+                    system_state,
+                    pay_b,
+                    ctx,
+                );
+                cetus_pool::repay_flash_swap(
+                    cetus_config,
+                    cetus_pool,
+                    balance::zero<QuoteCoin>(),
+                    borrowed_b,
+                    flash_receipt,
                 );
             };
             if (balance::value(&idle_b) > 0) {

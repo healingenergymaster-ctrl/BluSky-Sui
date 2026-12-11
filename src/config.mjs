@@ -51,7 +51,7 @@ export const SUI_CONFIG = {
     upgradeCap: process.env.VAULT_UPGRADE_CAP || '0x23a6d43eaffc2f1156f749d42e2b5610d8a3cd7de6bc1026706ec32240cff16f'
   },
 
-  // 100% On-Chain Delta-Neutral Vault (blusky_dn_vault: Cetus CLMM + NAVI Protocol)
+  // 100% On-Chain Delta-Neutral Vaults (blusky_dn_vault: Cetus + Turbos CLMM + NAVI Protocol)
   dnVault: {
     packageId: process.env.DN_VAULT_PACKAGE_ID || '',
     callPackageId: process.env.DN_VAULT_CALL_PACKAGE_ID || process.env.DN_VAULT_PACKAGE_ID || '',
@@ -59,6 +59,11 @@ export const SUI_CONFIG = {
     cetusAdminCap: process.env.DN_CETUS_VAULT_ADMIN_CAP || '',
     cetusOperatorCap: process.env.DN_CETUS_VAULT_OPERATOR_CAP || '',
     cetusPoolId: process.env.DN_CETUS_POOL_ID || '0x51e883ba7c0b566a26cbc8a94cd33eb0abd418a77cc1e60ad22fd9b1f29cd2ab',
+    turbosVaultId: process.env.DN_TURBOS_VAULT_OBJECT_ID || '',
+    turbosAdminCap: process.env.DN_TURBOS_VAULT_ADMIN_CAP || '',
+    turbosOperatorCap: process.env.DN_TURBOS_VAULT_OPERATOR_CAP || '',
+    turbosPoolId: process.env.DN_TURBOS_POOL_ID || '0x0df4f02d0e210169cb6d5aabd03c3058328c06f2c4dbb0804faa041159c78443',
+    turbosFeeType: process.env.DN_TURBOS_FEE_TYPE || '0x91bfbc386a41afcfd9b2533058d7e915a1d3829089cc268ff4333d54d6339ca1::fee500bps::FEE500BPS',
     upgradeCap: process.env.DN_VAULT_UPGRADE_CAP || '',
     // Keeper tuning: reduce gas burn & micro-churn while keeping urgent drift/HF instant
     rehedgeDriftPct: Number(process.env.DN_REHEDGE_DRIFT_PCT || 8.0),
@@ -180,10 +185,11 @@ export function getDnVaultCatalogEntry(config = SUI_CONFIG) {
   const objectId = process.env.DN_CETUS_VAULT_OBJECT_ID || config.dnVault?.cetusVaultId || '';
   const poolId = process.env.DN_CETUS_POOL_ID || config.dnVault?.cetusPoolId || config.pools.cetus_sui_usdc_tight;
   if (!pkgId || !objectId) return null;
+  const hasTurbosDn = Boolean(process.env.DN_TURBOS_VAULT_OBJECT_ID || config.dnVault?.turbosVaultId);
   return {
     key: 'dn_cetus005',
     label: 'Delta-Neutral (NAVI + Cetus 0.05%)',
-    shortLabel: 'Delta-Neutral',
+    shortLabel: hasTurbosDn ? 'DN Cetus 0.05%' : 'Delta-Neutral',
     dex: 'cetus',
     dexName: 'NAVI + Cetus',
     feeTier: '0.05%',
@@ -197,6 +203,41 @@ export function getDnVaultCatalogEntry(config = SUI_CONFIG) {
     objectId,
     operatorCap: process.env.DN_CETUS_VAULT_OPERATOR_CAP || config.dnVault?.cetusOperatorCap || ''
   };
+}
+
+export function getDnTurbosVaultCatalogEntry(config = SUI_CONFIG) {
+  const pkgId = process.env.DN_VAULT_PACKAGE_ID || config.dnVault?.packageId || '';
+  const callPkgId = process.env.DN_VAULT_CALL_PACKAGE_ID || config.dnVault?.callPackageId || pkgId;
+  const objectId = process.env.DN_TURBOS_VAULT_OBJECT_ID || config.dnVault?.turbosVaultId || '';
+  const poolId = process.env.DN_TURBOS_POOL_ID || config.dnVault?.turbosPoolId || config.pools.turbos_sui_usdc;
+  const feeType = process.env.DN_TURBOS_FEE_TYPE || config.dnVault?.turbosFeeType
+    || '0x91bfbc386a41afcfd9b2533058d7e915a1d3829089cc268ff4333d54d6339ca1::fee500bps::FEE500BPS';
+  if (!pkgId || !objectId) return null;
+  return {
+    key: 'dn_turbos005',
+    label: 'Delta-Neutral (NAVI + Turbos 0.05%)',
+    shortLabel: 'DN Turbos 0.05%',
+    dex: 'turbos',
+    dexName: 'NAVI + Turbos',
+    feeTier: '0.05%',
+    feeRateBps: 500,
+    tickSpacing: 10,
+    isCoinASui: true,
+    isDeltaNeutral: true,
+    poolId,
+    feeType,
+    packageId: pkgId,
+    callPackageId: callPkgId,
+    objectId,
+    operatorCap: process.env.DN_TURBOS_VAULT_OPERATOR_CAP || config.dnVault?.turbosOperatorCap || ''
+  };
+}
+
+export function getDnVaultCatalogEntries(config = SUI_CONFIG) {
+  return [
+    getDnVaultCatalogEntry(config),
+    getDnTurbosVaultCatalogEntry(config)
+  ].filter(Boolean);
 }
 
 export function resolveVaultConfig(vaultKeyOrId = null, config = SUI_CONFIG) {
