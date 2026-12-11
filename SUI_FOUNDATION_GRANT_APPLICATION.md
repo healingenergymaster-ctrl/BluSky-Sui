@@ -2,99 +2,102 @@
 
 **Project Name:** BluSky-Sui  
 **Live Mainnet dApp:** [https://app.bluskysui.xyz](https://app.bluskysui.xyz)  
-**Category:** DeFi Infrastructure / Concentrated Liquidity & Delta-Neutral Yield Vaults  
-**Requested Support:** $75,000 USD Milestone-Based Grant *(or Security Audit Subsidy / Co-Funded Tier-1 Move Audit + Mainnet Scaling Support)*  
-**Project Status:** Live Sui Mainnet Production Pilot (Move v4 Shared Vaults, Dual-DEX Cetus & Turbos, Live Bluefin Pro Hedging)  
-**Primary Ecosystem Partners:** Cetus Protocol, Turbos Finance, Bluefin Exchange  
+**Category:** DeFi Infrastructure / 100% On-Chain Delta-Neutral & Automated CLMM Yield Vaults  
+**Requested Support:** $75,000 USD Milestone-Based Grant *(or Sui Foundation Security Audit Subsidy / Co-Funded Tier-1 Move Audit + Mainnet Scaling Support)*  
+**Project Status:** Live Sui Mainnet Production Pilot (`blusky_dn_vault` Move v3 + `blusky_vault` Move v4 — 4 Live Vaults across NAVI, Cetus, and Turbos)  
+**Primary Ecosystem Partners:** NAVI Protocol, Cetus Protocol, Turbos Finance  
 
 ---
 
 ## 1. Executive Summary
 
-Concentrated Liquidity Market Makers (CLMMs) on Sui consistently generate some of the highest trading-fee yields in DeFi, yet **price drift frequently pushes static LP ranges out of bounds**, halting fee accrual and amplifying impermanent loss.
+Concentrated Liquidity Market Makers (CLMMs) on Sui consistently generate some of the highest organic fee yields in DeFi, yet two structural barriers limit broader USDC depositor adoption: **directional SUI price exposure / impermanent loss** and **out-of-range capital dormancy** when tight liquidity bands drift out of bounds.
 
-**BluSky-Sui** is an automated concentrated liquidity and delta-neutral yield protocol built natively for Sui. It continuously monitors live CLMM ranges across **Cetus Protocol (`0.05%`)** and **Turbos Finance (`0.05%`)**, executes atomic single-PTB tick re-centering with slippage protection, allows permissionless single-signer **USDC Zap-In** and **1-Click 100% USDC Zap-Out** withdrawals, and pairs active spot SUI delta with live **Bluefin Pro (`SUI-PERP`) 1x short hedging**.
+**BluSky-Sui** solves both problems **100% on-chain on Sui** with zero CEX custody and zero perpetual-exchange sunset risk. Its flagship product — **`blusky_dn_vault` (Move v3)** — is a **self-funded, single-sided Native Circle USDC delta-neutral vault engine** built on a DEX-agnostic core (`dn_core.move`) with live adapters for both **Cetus Protocol (`0.05%`)** (`dn_cetus.move`) and **Turbos Finance (`0.05%`)** (`dn_turbos.move`), hedged natively via **NAVI Protocol**:
 
-Using **Programmable Transaction Blocks (PTBs)**, **Mysticeti sub-second finality**, and the **Move 2024 object model (`VaultShare<CoinA, CoinB>`)**, BluSky-Sui replaces fragmented multi-transaction rebalancing with single-block atomic execution. The protocol is **live on Sui Mainnet today** at [app.bluskysui.xyz](https://app.bluskysui.xyz) running Move **v4** as an active pilot ahead of an external Tier-1 Move security audit and public TVL scaling.
+- Users deposit **100% Native Circle USDC** and exit in **100% Native Circle USDC** in a single permissionless transaction.
+- Each vault owns an isolated **NAVI `AccountCap`** directly inside its shared Move object: on every deposit, it supplies ~67% of USDC as NAVI collateral, borrows the exact matching SUI spot delta at ~50% LTV, and pairs it directly into the active Cetus or Turbos CLMM range with **zero swap slippage on deposit**.
+- Alongside the two live Delta-Neutral vaults (`DN Cetus 0.05%` and `DN Turbos 0.05%`), BluSky-Sui also operates two live automated CLMM-only vaults (`Cetus 0.05%` and `Turbos 0.05%`, `blusky_vault` Move v4) with single-tx USDC Zap-In and 1-Click 100% USDC Zap-Out.
+
+The full 4-vault protocol is **live on Sui Mainnet today** at [app.bluskysui.xyz](https://app.bluskysui.xyz) backed by **90/90 passing Move unit tests** (`39` in `blusky_dn_vault` + `51` in `blusky_vault`), active TVL caps (`$2,500` pilot caps per DN vault), and autonomous keepers ahead of an independent Tier-1 Move security audit and uncapped public scaling.
 
 ---
 
-## 2. Live Sui Mainnet Deployment & Verifiable On-Chain Proofs
+## 2. Live Sui Mainnet Deployments & Verifiable On-Chain Proofs
 
-Unlike conceptual proposals, BluSky-Sui is actively deployed on **Sui Mainnet** (`Move v4`) with live Cetus 0.05%, Turbos 0.05%, and Bluefin Pro integrations.
-
-### A. Published Mainnet Contracts & Live Vaults
+### A. Flagship 100% On-Chain Delta-Neutral Package (`blusky_dn_vault`, Move v3)
 
 | Role | On-Chain Address / ID | Explorer |
 | :--- | :--- | :--- |
-| **Move Package (`VAULT_PACKAGE_ID`, Original)** | `0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a` | [SuiVision Package ↗](https://suivision.xyz/package/0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a) |
-| **Upgraded Call Package (Move v4)** | `0x0e6405f42a9e91d3af5b3f8ddcb6ee66558afaba471233d3e61662fb17c40209` | [SuiVision v4 Package ↗](https://suivision.xyz/package/0x0e6405f42a9e91d3af5b3f8ddcb6ee66558afaba471233d3e61662fb17c40209) |
-| **Cetus 0.05% Vault (`cetus005`)** | `0xa6ef82cd00e4cbea40bcdbbe2d557590d73dc0c332478ac43ba6e13ea80441ae` | [SuiVision Vault ↗](https://suivision.xyz/object/0xa6ef82cd00e4cbea40bcdbbe2d557590d73dc0c332478ac43ba6e13ea80441ae) |
-| **Turbos 0.05% Vault (`turbos005`)** | `0x08c282087feee1850d6b66c0ceb2e6ad0885a58413d1bd561df19fd851aaac27` | [SuiVision Vault ↗](https://suivision.xyz/object/0x08c282087feee1850d6b66c0ceb2e6ad0885a58413d1bd561df19fd851aaac27) |
+| **Original Package (`DN_VAULT_PACKAGE_ID`)** | `0xa7c9f7f6dc248fabaf34b592c438c7573ca98775a2b5f3441b81d3322d26abe7` | [SuiVision v1 Anchor ↗](https://suivision.xyz/package/0xa7c9f7f6dc248fabaf34b592c438c7573ca98775a2b5f3441b81d3322d26abe7) |
+| **Upgraded Call Package (Move v3: `dn_core` + `dn_cetus` + `dn_turbos`)** | `0x1a600f15d49d737997c5150726585a77a7df840ef5fcebefe1a7edab1fb1cdf1` | [SuiVision v3 Package ↗](https://suivision.xyz/package/0x1a600f15d49d737997c5150726585a77a7df840ef5fcebefe1a7edab1fb1cdf1) |
+| **Live NAVI + Cetus 0.05% DN Vault (`dn_cetus005`)** | `0x81034d8241192e0e9747ad4dfa660560b2536877502c16df183c42679b9baf51` | [SuiVision Vault ↗](https://suivision.xyz/object/0x81034d8241192e0e9747ad4dfa660560b2536877502c16df183c42679b9baf51) |
+| **Live NAVI + Turbos 0.05% DN Vault (`dn_turbos005`)** | `0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf` | [SuiVision Vault ↗](https://suivision.xyz/object/0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf) |
 | **Protocol Fee Treasury (`@bluskysui` / `bluskysui.sui`)** | `0xa81ad397c3aadae2ddcfde5cef96aa21d4f445c918f8d819c5ea757aafa8f6db` | [SuiVision Account ↗](https://suivision.xyz/account/0xa81ad397c3aadae2ddcfde5cef96aa21d4f445c918f8d819c5ea757aafa8f6db) |
-| **Mainnet `UpgradeCap`** | `0x5f63c83a5db8ae679465e946e7fab8275378a36c1eaf3aba41e0f5a095dddd74` | [SuiVision Object ↗](https://suivision.xyz/object/0x5f63c83a5db8ae679465e946e7fab8275378a36c1eaf3aba41e0f5a095dddd74) |
+| **Mainnet `UpgradeCap` (`blusky_dn_vault`)** | `0xb59b6782bc1c6c3074583ad6170e35084b6d0ce8b43fd821124342835939f25d` | [SuiVision Object ↗](https://suivision.xyz/object/0xb59b6782bc1c6c3074583ad6170e35084b6d0ce8b43fd821124342835939f25d) |
 
-### B. Verifiable Mainnet Transactions
+### B. Automated CLMM-Only Vault Package (`blusky_vault`, Move v4)
+
+| Role | On-Chain Address / ID | Explorer |
+| :--- | :--- | :--- |
+| **Original Package (`VAULT_PACKAGE_ID`)** | `0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a` | [SuiVision v1 Anchor ↗](https://suivision.xyz/package/0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a) |
+| **Upgraded Call Package (Move v4)** | `0x0e6405f42a9e91d3af5b3f8ddcb6ee66558afaba471233d3e61662fb17c40209` | [SuiVision v4 Package ↗](https://suivision.xyz/package/0x0e6405f42a9e91d3af5b3f8ddcb6ee66558afaba471233d3e61662fb17c40209) |
+| **Cetus 0.05% CLMM Vault (`cetus005`)** | `0xa6ef82cd00e4cbea40bcdbbe2d557590d73dc0c332478ac43ba6e13ea80441ae` | [SuiVision Vault ↗](https://suivision.xyz/object/0xa6ef82cd00e4cbea40bcdbbe2d557590d73dc0c332478ac43ba6e13ea80441ae) |
+| **Turbos 0.05% CLMM Vault (`turbos005`)** | `0x08c282087feee1850d6b66c0ceb2e6ad0885a58413d1bd561df19fd851aaac27` | [SuiVision Vault ↗](https://suivision.xyz/object/0x08c282087feee1850d6b66c0ceb2e6ad0885a58413d1bd561df19fd851aaac27) |
+
+### C. Verifiable Live Mainnet Transactions
 
 | Action | Digest | Explorer |
 | :--- | :--- | :--- |
-| **Move v3 Upgrade (Permissionless Active LP)** | `DrYj3weEWqLB84buddiPy1gtAmmXuDYtDo6GJo4fjGCg` | [View Tx ↗](https://suivision.xyz/txblock/DrYj3weEWqLB84buddiPy1gtAmmXuDYtDo6GJo4fjGCg) |
-| **Move v4 Security Hardening Upgrade** | `AfPXqgLXUL7wZm6MWnX23iDk3YhzkMNjvgZjjzd8bLVM` | [View Tx ↗](https://suivision.xyz/txblock/AfPXqgLXUL7wZm6MWnX23iDk3YhzkMNjvgZjjzd8bLVM) |
+| **`blusky_dn_vault` v3 Upgrade (Adds `dn_turbos` + Collateral-First Flash-Swap Re-Hedge)** | `4f5AReuWxuDGdiyUa2qfopnPgMUYGM4UZPgMNNqzL8Tq` | [View Tx ↗](https://suivision.xyz/txblock/4f5AReuWxuDGdiyUa2qfopnPgMUYGM4UZPgMNNqzL8Tq) |
+| **Create `DnTurbosVault` (NAVI + Turbos 0.05%)** | `FA87AWhusjZmsVRHBv91YdgP1bsWrA3H2fFZz9KGgBwk` | [View Tx ↗](https://suivision.xyz/txblock/FA87AWhusjZmsVRHBv91YdgP1bsWrA3H2fFZz9KGgBwk) |
+| **Zero-Swap Seed `DnTurbosVault::open_initial_position` (0.00% swap loss, 1.858x HF)** | `G5jdB3edKsyugELZhdnVwLN28CkmCMRk2FYHkP8foymM` | [View Tx ↗](https://suivision.xyz/txblock/G5jdB3edKsyugELZhdnVwLN28CkmCMRk2FYHkP8foymM) |
+| **`blusky_vault` Move v4 Security Hardening Upgrade** | `AfPXqgLXUL7wZm6MWnX23iDk3YhzkMNjvgZjjzd8bLVM` | [View Tx ↗](https://suivision.xyz/txblock/AfPXqgLXUL7wZm6MWnX23iDk3YhzkMNjvgZjjzd8bLVM) |
 | **Mainnet `migrate_version` (`cetus005` + `turbos005` -> v4)** | `C4mmjKo3KFzoyc7PbmxVWu73v6hyVPeq9CJLNtYEstCF` | [View Tx ↗](https://suivision.xyz/txblock/C4mmjKo3KFzoyc7PbmxVWu73v6hyVPeq9CJLNtYEstCF) |
 
-### C. Earlier Sui Testnet Lifecycle Proofs
+---
 
-| Protocol Action | Transaction Digest | Verification |
-| :--- | :--- | :--- |
-| **1. Initial Testnet Publish (`0x9012c6...`)** | `6jkfDxKuKK9KYToXbpMTDmW2eFagj3Ssj7JAVfDKhSvX` | [SuiVision Testnet ↗](https://testnet.suivision.xyz/txblock/6jkfDxKuKK9KYToXbpMTDmW2eFagj3Ssj7JAVfDKhSvX) |
-| **2. Testnet Vault Instantiation (`0x630639...`)** | `CPD872yWoxBDPg9xSxfkiPwt74kdBJcuDqPLHwWiyoQK` | [SuiVision Testnet ↗](https://testnet.suivision.xyz/txblock/CPD872yWoxBDPg9xSxfkiPwt74kdBJcuDqPLHwWiyoQK) |
-| **3. Deposit & `VaultShare` Split** | `HW3Jn5RJbsXLnwXaYSqyDJq3mUZhHPUKPTcm9eqh8RvD` | [SuiVision Testnet ↗](https://testnet.suivision.xyz/txblock/HW3Jn5RJbsXLnwXaYSqyDJq3mUZhHPUKPTcm9eqh8RvD) |
-| **4. Fee Harvest & 10% Treasury Split** | `AXB5PTTWfs3hQ4ANgUk5vw1Eq9X6Bo2gLHnWEYJoYq31` | [SuiVision Testnet ↗](https://testnet.suivision.xyz/txblock/AXB5PTTWfs3hQ4ANgUk5vw1Eq9X6Bo2gLHnWEYJoYq31) |
-| **5. Partial Redemption & Burn** | `EmSjHzrkVRRcwbcrAYEHeEqH8VG2hPpaJiatnx5nGM2S` | [SuiVision Testnet ↗](https://testnet.suivision.xyz/txblock/EmSjHzrkVRRcwbcrAYEHeEqH8VG2hPpaJiatnx5nGM2S) |
+## 3. Why Sui? Technical Architecture & On-Chain Guarantees
+
+BluSky-Sui exploits three Sui-native primitives that cannot be replicated cleanly on EVM chains:
+
+1. **Zero-Swap Self-Funded Delta-Neutral Deposits (Atomic PTB + Move Hot Potatoes):**
+   - On every user deposit (`deposit_usdc`), a single atomic PTB refreshes NAVI's Pyth oracle feeds, verifies pool spot-vs-oracle alignment (`<= 1.5%`, defeating single-block flash-loan manipulation), harvests pending CLMM fees (preventing fee sniping), deposits ~67% USDC as NAVI collateral, borrows the exact matching SUI delta at ~50% LTV, adds liquidity directly into Cetus (via `AddLiquidityReceipt`) or Turbos (via on-chain `math_tick` + `math_liquidity`), verifies post-condition `HF >= 1.50x` and `NAV <= max_tvl_quote`, and mints `DnVaultShare<USDC, SUI>` strictly proportional to `nav_after - nav_before`.
+2. **Flash-Swap Unwind & Collateral-First Re-Hedging (Zero Custody Gap):**
+   - **Withdrawals (`withdraw_usdc`)** stay permanently open even if deposits are paused (`paused == true`) so users can never be locked out. After SUI rallies (where LP holds fewer SUI than borrowed), the contract executes an atomic Cetus or Turbos **`flash_swap` → repay NAVI SUI debt → withdraw NAVI USDC collateral → `repay_flash_swap`** in one Move call.
+   - **Delta Re-Hedging (`rehedge_delta`)** uses collateral-first `flash_swap` ordering (swaps excess SUI → supplies USDC collateral into NAVI **before** borrowing SUI) to prevent transient LTV spikes, and enforces a hard on-chain `<= 0.50%` max operator NAV impact cap so even a compromised operator key cannot bleed user funds.
+   - **Atomic Rebalance (`rebalance_range`)** collects active DEX rewarders (`collect_cetus_reward` / `collect_turbos_reward` routed strictly to admin `fee_treasury`), closes/burns the out-of-range position, neutralizes only the net delta drift `|rem_sui - navi_debt|`, and opens the re-centered ±10% band in one transaction.
+3. **Permissionless Liquidation Backstop (`emergency_deleverage`):**
+   - If extreme volatility ever pushes vault Health Factor below `1.25x`, **anyone** (not just the operator) can call `emergency_deleverage(25%..100%)` to unwind CLMM liquidity, pay down NAVI SUI debt, and boost collateral — with on-chain assertions verifying strict HF improvement and `<= 3.0%` bounded NAV impact.
 
 ---
 
-## 3. Problem Statement & Sui Advantage
+## 4. Security Posture & Pre-Audit Readiness
 
-1. **CLMM Capital Dormancy:** Tight SUI/USDC concentrated ranges (e.g., `0.05%` fee-tier pools) deliver high APRs only while spot remains in range. When price drifts out of bounds, LP fee yield drops to zero.
-2. **Atomic Execution via Sui PTBs:** BluSky-Sui chains fee collection, treasury fee split (`harvest_and_compound`), `remove_liquidity`, position close/burn (reclaiming SUI storage rebates), bounded ratio swap (`flash_swap` / `swap_router` with explicit `sqrtPriceLimit` and `minOut`), new tick-range open/mint, and hot-potato vault re-lock in **one atomic PTB**.
-3. **Permissionless User Flows:** Independently signed user transactions (`deposit_cetus_active`, `withdraw_cetus_active`, `deposit_turbos_active`, `withdraw_turbos_active`) mint/burn `VaultShare<CoinA, CoinB>` strictly from on-chain pool liquidity invariants (`delta_liq / liq_before`) without requiring an operator co-signature.
-
----
-
-## 4. Product Suite (Live on Mainnet Pilot)
-
-### Product 1: Automated Dual-DEX `0.05%` CLMM Vaults (Cetus + Turbos)
-- **Single-Sided USDC Zap-In:** Automatically swaps optimal USDC -> SUI, injects liquidity into the active pool position, and refunds unused dust in one transaction.
-- **Flexible Single-Tx Withdrawals:** Users choose **Pro-Rata (`USDC + SUI`)** with 0% swap fee or **1-Click `100% USDC (Auto-Swap)`** Zap-Out.
-- **Economic Viability Filter:** Automated rebalances only run when net gas + swap cost satisfies protocol cost-to-fee guardrails.
-
-### Product 2: Bluefin Pro Perps Delta-Neutral Hedging Layer
-- **Live `SUI-PERP` 1x Short Synchronization:** Tracks aggregate spot SUI exposure across Cetus + Turbos vaults and maintains a matching short hedge on **Bluefin Pro Mainnet** via slippage-bounded `LIMIT` + `IOC` orders.
-- **Instant Post-Tx Sync & Margin Transparency:** Every confirmed Mainnet deposit or withdrawal immediately triggers a hedge delta check; the dashboard displays live free margin capacity (`maxHedgeableNewDepositUsd`) and buffer health.
-
-### Product 3: Security Posture & Pre-Audit Hardening
-- Completed an **internal AI-assisted adversarial review** covering `vault.move` and both off-chain PTB builders, remediated all 8 identified issues in **Move v4**, and expanded [vault_tests.move](file:///c:/Projects/BluSky-Sui/move/tests/vault_tests.move) to **36/36 passing tests** (including idle-dilution prevention via `absorb_pro_rata_idle`, active-position guards on legacy entries, `ExpectedPosKey` custody locks, `VersionKey` gating, and tight PTB swap slippage bounds).
-- **Important Transparency:** Internal pre-audit hardening is *not* a substitute for an independent Tier-1 Move security audit. Before scaling public external TVL, BluSky-Sui plans an external formal Move audit, `AdminCap`/`UpgradeCap` multisig governance, and deployment of a clean fresh `original-id` package (so historical `v1–v3` bytecode cannot interact with public vaults).
+- **Comprehensive Move Test Coverage:** **90/90 passing Move unit tests** across both packages:
+  - `blusky_dn_vault` (**39/39 tests** in [dn_vault_tests.move](file:///c:/Projects/BluSky-Sui/move_dn/tests/dn_vault_tests.move) & [dn_turbos_tests.move](file:///c:/Projects/BluSky-Sui/move_dn/tests/dn_turbos_tests.move)): zero-swap deposit, pro-rata withdrawal under steady/rally/crash regimes, dual-direction re-hedging, unclaimed-rewarder close/burn protection, pause/unpause exit guarantee, permissionless emergency deleverage, flash-loan spot-vs-oracle divergence aborts, stale oracle aborts, TVL caps, revoked operator epochs, and spoofed pool/positions guards.
+  - `blusky_vault` (**51/51 tests** in [vault_tests.move](file:///c:/Projects/BluSky-Sui/move/tests/vault_tests.move)): idle-dilution protection, active-position guards, hot-potato rebalance custody locks, and version gating.
+- **Compact, Clean Audit Surface:** `blusky_dn_vault` is **4,503 nSLOC** total across 3 Move 2024 modules (`dn_core.move`: 943 nSLOC, `dn_cetus.move`: 1,644 nSLOC, `dn_turbos.move`: 1,916 nSLOC), with high structural symmetry between `dn_cetus` and `dn_turbos`.
+- **Transparent Pre-Scaling Commitments:** Internal testing is *not* a substitute for an independent Tier-1 Move security audit. Before lifting pilot TVL caps (`$2,500`) for broad public deposits, BluSky-Sui will complete an external Move audit, move `AdminCap` / `UpgradeCap` to a Sui multisig, and publish a public audit report + bug bounty.
 
 ---
 
 ## 5. Roadmap & Requested Support
 
-We welcome **either** a milestone-based ecosystem grant (**$75,000 USD**) **or** **Sui Foundation Security Audit Subsidy / Co-Funded Partner Audit Support** with Cetus, Turbos, and Bluefin:
+We welcome **either** a milestone-based ecosystem grant (**$75,000 USD**) **or** a **Sui Foundation Security Audit Subsidy / Co-Funded Tier-1 Audit** alongside **NAVI Protocol, Cetus Protocol, and Turbos Finance**:
 
 | Milestone | Status | Scope & Deliverables | Target Allocation |
 | :--- | :--- | :--- | :--- |
-| **M1: Core Engine, Dual-DEX Mainnet Pilot & Move v4** | **Completed ✅** | Atomic Cetus & Turbos PTBs, Bluefin Pro IOC hedging, permissionless USDC Zap-In & 100% USDC Zap-Out, Wallet Standard web dApp (`app.bluskysui.xyz`), 36/36 Move tests. | **$20,000** *(Retroactive / Pilot Verification)* |
-| **M2: External Tier-1 Move Audit & Clean Mainnet Launch** | **Next Priority 🎯** | Independent audit by OtterSec / MoveBit / Zellic *(eligible for Sui Foundation audit subsidy / co-funding)*, public report, multisig governance, and clean `original-id` Mainnet vault migration. | **$25,000** *(6 Weeks)* |
-| **M3: Open-Source TypeScript SDK & Partner Integrations** | **Planned** | Published `@blusky-sui/sdk` npm package, Cetus/Turbos vault adapter docs, unified perp/LP NAV settlement keeper, and monitoring telemetry. | **$15,000** *(4–6 Weeks)* |
-| **M4: Public TVL Scaling & Ecosystem Co-Marketing** | **Planned** | Uncapped public launch across Cetus, Turbos, and Bluefin, DefiLlama adapter listing, and TVL growth incentives. | **$15,000** *(4 Weeks)* |
+| **M1: Dual-DEX 100% On-Chain Delta-Neutral Core (`dn_core`, `dn_cetus`, `dn_turbos`) + Live Mainnet Pilot** | **Completed ✅** | Live `blusky_dn_vault` Move v3 (`dn_cetus005` + `dn_turbos005`) + `blusky_vault` Move v4 (`cetus005` + `turbos005`), autonomous dual-vault keepers, Wallet Standard web dApp (`app.bluskysui.xyz`), 90/90 Move unit tests. | **$20,000** *(Retroactive / Pilot Verification)* |
+| **M2: Independent Tier-1 Move Security Audit & Multisig Launch** | **Next Priority 🎯** | External audit by **MoveBit / OtterSec / Zellic / Verichains** *(eligible for Sui Foundation audit subsidy)*, optional Certora Sui Prover invariants on `dn_core`, public audit report, multisig `AdminCap`/`UpgradeCap`, and HackenProof bug bounty. | **$30,000** *(4–6 Weeks)* |
+| **M3: Open-Source TypeScript SDK & Multi-Pool Expansion** | **Planned** | Published `@blusky-sui/sdk` npm package, automated yield routing across Cetus + Turbos pools, additional volatile/USDC pairs (e.g., DEEP/USDC, WAL/USDC), and real-time keeper telemetry API. | **$15,000** *(4–6 Weeks)* |
+| **M4: Public TVL Scaling & Ecosystem Integrations** | **Planned** | Uncapped public launch across NAVI, Cetus, and Turbos, DefiLlama TVL adapter listing, and `DnVaultShare` collateral/composability integrations. | **$10,000** *(4 Weeks)* |
 
 ---
 
-## 6. Protocol Economics & Ecosystem Synergy
+## 6. Protocol Economics & Sui Ecosystem Synergy
 
-- **Fee Model:** `0%` management/deposit/exit fee; **10.0% performance fee** strictly on harvested LP trading yield (`90%` compounded directly back into vault liquidity).
-- **Cetus & Turbos:** Keeps concentrated liquidity centered around spot price, reducing slippage and increasing fee velocity on flagship `0.05%` SUI/USDC pools.
-- **Bluefin Pro:** Drives sustained `SUI-PERP` delta-neutral hedging volume and balanced open interest.
-- **Composability:** Transferable `VaultShare<CoinA, CoinB>` objects enable downstream collateral integrations across Sui money markets.
+- **Fee Model:** `0%` deposit, management, or exit fee; **10.0% performance fee** strictly on harvested CLMM trading yield (`90%` auto-compounded directly back into vault NAVI collateral), routed transparently on-chain to `@bluskysui`.
+- **NAVI Protocol:** Drives sticky, high-HF (`1.50x–1.85x`) Native Circle USDC supply liquidity and organic SUI borrow utilization with a built-in permissionless `emergency_deleverage` liquidation backstop.
+- **Cetus Protocol & Turbos Finance:** Keeps tight `±10%` concentrated liquidity continuously centered around live spot price on flagship `0.05%` SUI/USDC pools, tightening spreads and maximizing fee velocity across both DEXs.
+- **Composability:** Standard transferable `DnVaultShare<USDC, SUI>` objects represent pure delta-neutral USDC yield positions ready for downstream DeFi integrations across Sui.
