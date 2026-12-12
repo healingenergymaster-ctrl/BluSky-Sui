@@ -1,13 +1,19 @@
 // scripts/upgrade_vault_mainnet.mjs
 // Upgrades the deployed blusky_vault Move package on Sui Mainnet in-place via UpgradeCap,
-// preserving existing Vault & VaultShare state while adding active-LP deposit/withdraw functions.
+// preserving existing Vault & VaultShare state while updating external protocol linkages (e.g. Cetus v16).
+//
+// Usage:
+//   node scripts/upgrade_vault_mainnet.mjs --dry-run   # Simulate upgrade on live Mainnet (no gas spent)
+//   node scripts/upgrade_vault_mainnet.mjs             # Execute live Mainnet upgrade
 
 import fs from 'fs';
 import path from 'path';
 import { execSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
+import { blake2b } from '@noble/hashes/blake2.js';
 import { Transaction } from '@mysten/sui/transactions';
+import { normalizeSuiObjectId } from '@mysten/sui/utils';
 import { WalletManager } from '../src/services/wallet.mjs';
 import { CetusService } from '../src/services/cetus.mjs';
 
@@ -16,6 +22,7 @@ const __dirname = path.dirname(__filename);
 const rootDir = path.resolve(__dirname, '..');
 const envPath = path.join(rootDir, '.env');
 const publishedTomlPath = path.join(rootDir, 'move', 'Published.toml');
+const GQL_URL = 'https://graphql.mainnet.sui.io/graphql';
 
 dotenv.config({ path: envPath, override: true });
 
@@ -60,12 +67,80 @@ function updatePublishedMainnet(newPackageId) {
   fs.writeFileSync(publishedTomlPath, head + tail, 'utf8');
 }
 
-async function main() {
-  const wallet = new WalletManager(process.env.SUI_PRIVATE_KEY);
-  if (!wallet.isConfigured()) throw new Error('SUI_PRIVATE_KEY not configured in .env');
+async function resolveTransitiveMainnetDeps(baseDeps) {
+  const byOriginal = new Map();
+  const visited = new Set();
+  const queue = [...baseDeps];
 
-  const keypair = wallet.getKeypair();
-  const sender = wallet.getAddress();
+  while (queue.length > 0) {
+    const addr = queue.shift();
+    const norm = addr.toLowerCase();
+    if (visited.has(norm)) continue;
+    visited.add(norm);
+
+    const r = await fetch(GQL_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        query: `{ package(address: "${addr}") { address version linkage { originalId upgradedId version } } }`
+      })
+    });
+    const pkg = (await r.json()).data?.package;
+    if (!pkg) continue;
+
+    if (!/^0x0+[123]$/.test(norm)) {
+      const vr = await fetch(GQL_URL, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ query: `{ packageVersions(address: "${addr}", first: 1) { nodes { address } } }` })
+      });
+      const orig = ((await vr.json()).data?.packageVersions?.nodes?.[0]?.address || addr).toLowerCase();
+      const prev = byOriginal.get(orig);
+      if (!prev || pkg.version > prev.version) {
+        byOriginal.set(orig, { upgradedId: pkg.address, version: pkg.version });
+      }
+    } else {
+      byOriginal.set(norm, { upgradedId: pkg.address, version: pkg.version });
+    }
+
+    for (const l of (pkg.linkage || [])) {
+      const orig = l.originalId.toLowerCase();
+      const prev = byOriginal.get(orig);
+      if (!prev || l.version > prev.version) {
+        byOriginal.set(orig, { upgradedId: l.upgradedId, version: l.version });
+      }
+      if (!visited.has(l.upgradedId.toLowerCase())) {
+        queue.push(l.upgradedId);
+      }
+    }
+  }
+
+  return [...byOriginal.values()].map((v) => v.upgradedId);
+}
+
+function computeSuiPackageDigest(modulesBase64, dependenciesHex) {
+  const components = [];
+  for (const modB64 of modulesBase64) {
+    const modBytes = Buffer.from(modB64, 'base64');
+    components.push(Buffer.from(blake2b(modBytes, { dkLen: 32 })));
+  }
+  for (const depHex of dependenciesHex) {
+    const norm = normalizeSuiObjectId(depHex).replace(/^0x/, '');
+    components.push(Buffer.from(norm, 'hex'));
+  }
+  components.sort((a, b) => Buffer.compare(a, b));
+  return Array.from(blake2b(Buffer.concat(components), { dkLen: 32 }));
+}
+
+async function main() {
+  const dryRun = process.argv.includes('--dry-run');
+  const wallet = new WalletManager(process.env.SUI_PRIVATE_KEY);
+  if (!dryRun && !wallet.isConfigured()) throw new Error('SUI_PRIVATE_KEY not configured in .env');
+
+  const keypair = wallet.isConfigured() ? wallet.getKeypair() : null;
+  const sender = wallet.isConfigured()
+    ? wallet.getAddress()
+    : '0xda645b2de6938a7160a6ea31419059d9240f3fab038abc41e1a41fc99c660d33';
   const cetusService = new CetusService('mainnet');
   const grpcClient = cetusService.getGrpcClient();
 
@@ -75,7 +150,7 @@ async function main() {
     throw new Error('VAULT_PACKAGE_ID and VAULT_UPGRADE_CAP must be set in .env');
   }
 
-  console.log(`🔨 Compiling blusky_vault bytecode for Mainnet...`);
+  console.log('🔨 Compiling blusky_vault bytecode for Mainnet...');
   const suiCli = getSuiCli();
   const buildOut = execSync(`"${suiCli}" move --client.env mainnet build --build-env mainnet --dump-bytecode-as-base64 --path move`, {
     cwd: rootDir,
@@ -84,23 +159,27 @@ async function main() {
   const jsonLine = buildOut.slice(buildOut.lastIndexOf('{"modules":'));
   const compiled = JSON.parse(jsonLine);
 
-  console.log(`🚀 Upgrading Mainnet package ${currentPkg} using UpgradeCap ${upgradeCapId}...`);
+  const dependencies = await resolveTransitiveMainnetDeps(compiled.dependencies);
+  const upgradeDigest = computeSuiPackageDigest(compiled.modules, dependencies);
+  console.log(`📦 Compiled ${compiled.modules.length} module(s); resolved ${dependencies.length} Mainnet dependencies.`);
+
+  console.log(`🚀 ${dryRun ? 'Simulating' : 'Upgrading'} Mainnet package ${currentPkg} using UpgradeCap ${upgradeCapId}...`);
   const tx = new Transaction();
   tx.setSender(sender);
-  tx.setGasBudget(250_000_000);
+  tx.setGasBudget(1_500_000_000);
 
   const [ticket] = tx.moveCall({
     target: '0x2::package::authorize_upgrade',
     arguments: [
       tx.object(upgradeCapId),
       tx.pure.u8(0), // UpgradePolicy::COMPATIBLE
-      tx.pure.vector('u8', compiled.digest)
+      tx.pure.vector('u8', upgradeDigest)
     ]
   });
 
   const receipt = tx.upgrade({
     modules: compiled.modules,
-    dependencies: compiled.dependencies,
+    dependencies,
     package: currentPkg,
     ticket
   });
@@ -110,9 +189,25 @@ async function main() {
     arguments: [tx.object(upgradeCapId), receipt]
   });
 
-  const res = await grpcClient.signAndExecuteTransaction({
-    transaction: tx,
-    signer: keypair,
+  const txBytes = await tx.build({ client: grpcClient });
+  const sim = await grpcClient.simulateTransaction({ transaction: txBytes, include: { effects: true } });
+  const simRes = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
+  if (!simRes?.status?.success) {
+    throw new Error(`Upgrade simulation failed: ${JSON.stringify(simRes?.status?.error)}`);
+  }
+  const g = simRes.effects?.gasUsed;
+  const estSui = g ? (Number(g.computationCost) + Number(g.storageCost) - Number(g.storageRebate)) / 1e9 : 0;
+  console.log(`✅ Upgrade dry-run PASSED on live Sui Mainnet! Estimated gas: ${estSui.toFixed(4)} SUI`);
+
+  if (dryRun) {
+    console.log('ℹ️  Dry-run complete. Re-run without `--dry-run` to execute on Mainnet.');
+    return;
+  }
+
+  const sig = await keypair.signTransaction(txBytes);
+  const res = await grpcClient.executeTransaction({
+    transaction: txBytes,
+    signatures: [sig.signature],
     include: { effects: true, objectTypes: true }
   });
 
@@ -124,7 +219,7 @@ async function main() {
   await grpcClient.waitForTransaction({ digest: txObj.digest });
 
   const pkgChange = (txObj.effects?.changedObjects || []).find(
-    (c) => c.idOperation === 'Created' && c.outputState === 'PackageWrite'
+    (c) => c.outputState === 'PackageWrite'
   );
   const newPackageId = pkgChange?.objectId;
   if (!newPackageId) {
@@ -144,4 +239,3 @@ main().catch((err) => {
   console.error('❌ Mainnet upgrade error:', err.message);
   process.exit(1);
 });
-

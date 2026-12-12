@@ -20,7 +20,7 @@ import { fetchLiveSuiPrice, fetchLivePoolStats, computeRewardersDailyUsd } from 
 export const CETUS_CONFIG = {
   mainnet: {
     packageId: '0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb',
-    publishedAt: '0x260693ec785a6e6c9d81d58c7d2ff72f1288ae0fa6a9725abe05a6478b11f084', // Live v15 Mainnet package
+    publishedAt: '0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd', // Live v16 Mainnet package
     globalConfigId: '0xdaa46292632c3c4d8f31f23ea0f9b36a28ff3677e9684980e4438403a67a3d8f',
     rewarderGlobalVaultId: '0xce7bceef26d3ad1f6d9b6f13a953f053e6ed3ca77907516481ce99ae8e588f2b',
     pools: {
