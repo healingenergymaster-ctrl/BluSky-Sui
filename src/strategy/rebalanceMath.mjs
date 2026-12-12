@@ -516,7 +516,9 @@ export function computeCetusFlashSwapAndAddPlan({
   targetExtraRatioA = 0, // Optional extra CoinA per unit of LP CoinA (e.g. idleA / posA)
   targetExtraRatioB = 0, // Optional extra CoinB per unit of LP CoinB (e.g. idleB / posB)
   reserveIdleAToPosInB = 0, // Optional idleA / vaultPosInB (handles out-of-range posA == 0 && idleA > 0)
-  reserveIdleBToPosInB = 0  // Optional idleB / vaultPosInB (handles out-of-range posB == 0 && idleB > 0)
+  reserveIdleBToPosInB = 0, // Optional idleB / vaultPosInB (handles out-of-range posB == 0 && idleB > 0)
+  idleAPerLiq = 0, // Exact on-chain absorb_pro_rata_idle CoinA per unit liquidity (idleA / liq_before / safety)
+  idleBPerLiq = 0  // Exact on-chain absorb_pro_rata_idle CoinB per unit liquidity (idleB / liq_before / safety)
 }) {
   const rawA = BigInt(rawCoinA || 0n);
   const rawB = BigInt(rawCoinB || 0n);
@@ -541,8 +543,15 @@ export function computeCetusFlashSwapAndAddPlan({
   const LBN = new BigNumber(effectiveLBig.toString());
   const hasDepth = LBN.gt(0);
 
-  // Analytical target ratio B/A at a given sqrtPrice, including any pro-rata idle reserve demand
-  const computeTargetRatioBPerA = (sqrtBN) => {
+  const idleAPerL = Math.max(0, Number(idleAPerLiq) || 0);
+  const idleBPerL = Math.max(0, Number(idleBPerLiq) || 0);
+  const extraRatioANum = Math.max(0, Number(targetExtraRatioA) || 0);
+  const extraRatioBNum = Math.max(0, Number(targetExtraRatioB) || 0);
+  const reserveIdleANum = Math.max(0, Number(reserveIdleAToPosInB) || 0);
+  const reserveIdleBNum = Math.max(0, Number(reserveIdleBToPosInB) || 0);
+
+  // Exact per-unit-liquidity LP and total (LP + pro-rata idle) demands at a given sqrtPrice
+  const computeNeedsPerLiq = (sqrtBN) => {
     let lpA = new BigNumber(0);
     let lpB = new BigNumber(0);
     if (sqrtBN.lte(lowerSqrtFloatBN)) {
@@ -556,11 +565,19 @@ export function computeCetusFlashSwapAndAddPlan({
     const priceHere = sqrtBN.multipliedBy(sqrtBN);
     const lpValInB = lpA.multipliedBy(priceHere).plus(lpB);
 
-    const totalNeedA = lpA.multipliedBy(1 + Math.max(0, Number(targetExtraRatioA) || 0))
-      .plus(lpValInB.multipliedBy(Math.max(0, Number(reserveIdleAToPosInB) || 0)));
-    const totalNeedB = lpB.multipliedBy(1 + Math.max(0, Number(targetExtraRatioB) || 0))
-      .plus(lpValInB.multipliedBy(Math.max(0, Number(reserveIdleBToPosInB) || 0)));
+    const totalNeedA = idleAPerL > 0
+      ? lpA.plus(idleAPerL)
+      : lpA.multipliedBy(1 + extraRatioANum).plus(lpValInB.multipliedBy(reserveIdleANum));
+    const totalNeedB = idleBPerL > 0
+      ? lpB.plus(idleBPerL)
+      : lpB.multipliedBy(1 + extraRatioBNum).plus(lpValInB.multipliedBy(reserveIdleBNum));
 
+    return { lpA, lpB, totalNeedA, totalNeedB };
+  };
+
+  // Analytical target ratio B/A at a given sqrtPrice, including any pro-rata idle reserve demand
+  const computeTargetRatioBPerA = (sqrtBN) => {
+    const { totalNeedA, totalNeedB } = computeNeedsPerLiq(sqrtBN);
     if (totalNeedA.lte(0) && totalNeedB.gt(0)) return { onlyA: false, onlyB: true, ratio: new BigNumber(Infinity) };
     if (totalNeedB.lte(0) && totalNeedA.gt(0)) return { onlyA: true, onlyB: false, ratio: new BigNumber(0) };
     return { onlyA: false, onlyB: false, ratio: totalNeedB.dividedBy(totalNeedA) };
@@ -635,7 +652,7 @@ export function computeCetusFlashSwapAndAddPlan({
     const totalValInB = amtABN.multipliedBy(rawPriceBPerABN).plus(amtBBN);
     const spotTargetA = totalValInB.dividedBy(rawPriceBPerABN.plus(initR));
 
-    if (amtABN.gt(spotTargetA.multipliedBy(1.005)) && rawA > 0n) {
+    if ((amtABN.gt(spotTargetA.multipliedBy(1.005)) || (rawB === 0n && initR.gt(0))) && rawA > 0n) {
       // Iterative fee + price-impact solver for A -> B
       let maxDxBN = amtABN;
       if (hasDepth && curSqrtFloatBN.gt(lowerSqrtFloatBN)) {
@@ -675,7 +692,7 @@ export function computeCetusFlashSwapAndAddPlan({
         postSqrtFloatBN = est.postSqrtBN;
         postSqrtX64BN = new BN(est.postSqrtBN.multipliedBy(q64).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
       }
-    } else if (amtABN.lt(spotTargetA.multipliedBy(0.995)) && rawB > 0n) {
+    } else if ((amtABN.lt(spotTargetA.multipliedBy(0.995)) || (rawA === 0n && initR.isFinite())) && rawB > 0n) {
       // Iterative fee + price-impact solver for B -> A
       let maxDyBN = amtBBN;
       if (hasDepth && upperSqrtFloatBN.gt(curSqrtFloatBN)) {
@@ -720,45 +737,70 @@ export function computeCetusFlashSwapAndAddPlan({
     }
   }
 
-  // Pick limiting coin for add_liquidity_fix_coin using post-swap sqrtPrice (BigInt-safe)
+  // Pick limiting coin for add_liquidity_fix_coin using post-swap sqrtPrice (BigInt-safe),
+  // applying per-coin pro-rata idle reserves cleanly so each coin reserves only its own idle share.
   const factor = Math.max(0.5, 1 - safetyBufferPct / 100);
-  const safeMaxABig = BigInt(BigNumber.max(0, estABN.multipliedBy(factor)).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
-  const safeMaxBBig = BigInt(BigNumber.max(0, estBBN.multipliedBy(factor)).integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
+  const safeMaxABN = BigNumber.max(0, estABN.multipliedBy(factor));
+  const safeMaxBBN = BigNumber.max(0, estBBN.multipliedBy(factor));
+  const safeMaxABig = BigInt(safeMaxABN.integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
+  const safeMaxBBig = BigInt(safeMaxBBN.integerValue(BigNumber.ROUND_FLOOR).toFixed(0));
+
+  const postNeeds = computeNeedsPerLiq(postSqrtFloatBN);
+  const hasIdleA = postNeeds.totalNeedA.gt(postNeeds.lpA);
+  const hasIdleB = postNeeds.totalNeedB.gt(postNeeds.lpB);
+  const hasIdleReserve = hasIdleA || hasIdleB;
+
+  let lpCapABig = safeMaxABig;
+  let lpCapBBig = safeMaxBBig;
+  if (hasIdleReserve) {
+    // Keep >= 2 raw base units of headroom for on-chain mul_div_ceil_u256 rounding on any side with idle demand
+    const availABN = hasIdleA ? BigNumber.max(0, safeMaxABN.minus(2)) : safeMaxABN;
+    const availBBN = hasIdleB ? BigNumber.max(0, safeMaxBBN.minus(2)) : safeMaxBBN;
+    const maxLFromA = postNeeds.totalNeedA.gt(0) ? availABN.dividedBy(postNeeds.totalNeedA) : new BigNumber(Infinity);
+    const maxLFromB = postNeeds.totalNeedB.gt(0) ? availBBN.dividedBy(postNeeds.totalNeedB) : new BigNumber(Infinity);
+    const maxFeasibleL = BigNumber.min(maxLFromA, maxLFromB);
+    lpCapABig = (maxFeasibleL.isFinite() && postNeeds.lpA.gt(0))
+      ? clampBigInt(maxFeasibleL.multipliedBy(postNeeds.lpA), safeMaxABig)
+      : 0n;
+    lpCapBBig = (maxFeasibleL.isFinite() && postNeeds.lpB.gt(0))
+      ? clampBigInt(maxFeasibleL.multipliedBy(postNeeds.lpB), safeMaxBBig)
+      : 0n;
+  }
 
   const postOnlyA = postSqrtX64BN.lte(lowerSqrtBN);
   const postOnlyB = postSqrtX64BN.gte(upperSqrtBN);
 
   let isFixA = postOnlyA;
-  let redeployFixAmount = isFixA ? safeMaxABig : safeMaxBBig;
+  let redeployFixAmount = isFixA ? lpCapABig : lpCapBBig;
   let estimatedDeltaLiquidity = 0n;
-  let expectedDeployA = isFixA ? safeMaxABig : 0n;
-  let expectedDeployB = isFixA ? 0n : safeMaxBBig;
+  let expectedDeployA = isFixA ? lpCapABig : 0n;
+  let expectedDeployB = isFixA ? 0n : lpCapBBig;
 
   if (!postOnlyA && !postOnlyB) {
-    if (safeMaxABig > 0n) {
+    if (lpCapABig > 0n) {
       const testFixA = ClmmPoolUtil.estLiquidityAndcoinAmountFromOneAmounts(
         Number(lowerTick),
         Number(upperTick),
-        new BN(safeMaxABig.toString()),
+        new BN(lpCapABig.toString()),
         true,
         true,
         0,
         postSqrtX64BN
       );
       const reqBForFixA = BigInt(testFixA.coinAmountB.toString());
-      if (reqBForFixA <= safeMaxBBig) {
+      if (reqBForFixA <= lpCapBBig) {
         isFixA = true;
-        redeployFixAmount = safeMaxABig;
+        redeployFixAmount = lpCapABig;
         estimatedDeltaLiquidity = BigInt(testFixA.liquidityAmount.toString());
         expectedDeployA = BigInt(testFixA.coinAmountA.toString());
         expectedDeployB = reqBForFixA;
-      } else if (safeMaxBBig > 0n) {
+      } else if (lpCapBBig > 0n) {
         isFixA = false;
-        redeployFixAmount = safeMaxBBig;
+        redeployFixAmount = lpCapBBig;
         const testFixB = ClmmPoolUtil.estLiquidityAndcoinAmountFromOneAmounts(
           Number(lowerTick),
           Number(upperTick),
-          new BN(safeMaxBBig.toString()),
+          new BN(lpCapBBig.toString()),
           false,
           true,
           0,
@@ -768,13 +810,13 @@ export function computeCetusFlashSwapAndAddPlan({
         expectedDeployA = BigInt(testFixB.coinAmountA.toString());
         expectedDeployB = BigInt(testFixB.coinAmountB.toString());
       }
-    } else if (safeMaxBBig > 0n) {
+    } else if (lpCapBBig > 0n) {
       isFixA = false;
-      redeployFixAmount = safeMaxBBig;
+      redeployFixAmount = lpCapBBig;
       const testFixB = ClmmPoolUtil.estLiquidityAndcoinAmountFromOneAmounts(
         Number(lowerTick),
         Number(upperTick),
-        new BN(safeMaxBBig.toString()),
+        new BN(lpCapBBig.toString()),
         false,
         true,
         0,
@@ -835,6 +877,8 @@ export function computeCetusFlashSwapAndAddPlan({
     estimatedSwapOutRaw: BigInt(BigNumber.max(0, estSwapOutBN).integerValue(BigNumber.ROUND_FLOOR).toFixed(0)),
     isFixA,
     redeployFixAmount,
+    lpCapA: lpCapABig,
+    lpCapB: lpCapBBig,
     estimatedDeltaLiquidity,
     expectedDeployA,
     expectedDeployB,
@@ -936,10 +980,13 @@ export function computeDepositLpAllocation({
 }) {
   const posA = Number(vaultSnapshot?.positionAmounts?.amountA || 0n);
   const posB = Number(vaultSnapshot?.positionAmounts?.amountB || 0n);
-  const idleA = Number(vaultSnapshot?.idleA || 0n);
-  const idleB = Number(vaultSnapshot?.idleB || 0n);
-  const totalRawA = Number(vaultSnapshot?.totalRawA || 0n);
-  const totalRawB = Number(vaultSnapshot?.totalRawB || 0n);
+  const posLiq = Number(vaultSnapshot?.position?.liquidity || 0n);
+  const feeOwedA = Number(vaultSnapshot?.position?.tokensOwedA || 0n);
+  const feeOwedB = Number(vaultSnapshot?.position?.tokensOwedB || 0n);
+  const idleA = Number(vaultSnapshot?.idleA || 0n) + feeOwedA;
+  const idleB = Number(vaultSnapshot?.idleB || 0n) + feeOwedB;
+  const totalRawA = Number(vaultSnapshot?.totalRawA || 0n) + feeOwedA;
+  const totalRawB = Number(vaultSnapshot?.totalRawB || 0n) + feeOwedB;
 
   const price = Number(rawPriceBPerA || 0);
   const vaultPosInB = posA * price + posB;
@@ -948,6 +995,10 @@ export function computeDepositLpAllocation({
   const lpShareOfVault = (vaultTvlInB > 0 && vaultPosInB > 0)
     ? Math.min(1, vaultPosInB / vaultTvlInB)
     : 1;
+
+  // Exact on-chain absorb_pro_rata_idle demand per unit of added liquidity (invariant to price/tick range)
+  const idleAPerLiq = (idleA > 0 && posLiq > 0) ? (idleA / posLiq) / safetyFactor : 0;
+  const idleBPerLiq = (idleB > 0 && posLiq > 0) ? (idleB / posLiq) / safetyFactor : 0;
 
   // Extra CoinA/CoinB required per unit of LP CoinA/CoinB when in-range
   const extraRatioA = (idleA > 0 && posA > 0) ? (idleA / posA) / safetyFactor : 0;
@@ -972,6 +1023,8 @@ export function computeDepositLpAllocation({
     lpShareOfVault,
     capA,
     capB,
+    idleAPerLiq,
+    idleBPerLiq,
     extraRatioA,
     extraRatioB,
     reserveIdleAToPosInB,

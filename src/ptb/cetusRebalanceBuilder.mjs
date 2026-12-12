@@ -25,12 +25,6 @@ export function tickToU32(tick) {
 const isValidSuiObjectId = (id) => typeof id === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(id) && id.length >= 34;
 const MIN_SQRT_PRICE_X64 = 4295048017n;
 const MAX_SQRT_PRICE_X64 = 79226673515401279992447579054n;
-const scaleBigIntByFloat = (valBig, frac) => {
-  const v = BigInt(valBig || 0n);
-  if (v <= 0n || !Number.isFinite(frac) || frac <= 0) return 0n;
-  const scaledBps = BigInt(Math.max(1, Math.floor(frac * 1_000_000)));
-  return (v * scaledBps) / 1_000_000n;
-};
 const clampSqrtLimit = (limit, a2b) => {
   if (limit === undefined || limit === null || limit === '') {
     return a2b ? MIN_SQRT_PRICE_X64 : MAX_SQRT_PRICE_X64;
@@ -787,7 +781,8 @@ export class CetusRebalancePtbBuilder {
       maxCap: 1.0
     });
 
-    const swapSafetyBufferPct = 5.0;
+    const swapSlippagePct = Math.max(Number(SUI_CONFIG.strategy.maxSlippagePct || 0.5), 1.5);
+    const swapSafetyBufferPct = Math.max(2.5, swapSlippagePct + 1.0);
     const swapPlan = computeCetusFlashSwapAndAddPlan({
       rawCoinA,
       rawCoinB,
@@ -797,33 +792,29 @@ export class CetusRebalancePtbBuilder {
       upperTick: pos.upperTick,
       feeRateBps: pool.feeRate || 500,
       safetyBufferPct: swapSafetyBufferPct,
-      slippagePct: Math.max(Number(SUI_CONFIG.strategy.maxSlippagePct || 0.5), 1.5),
+      slippagePct: swapSlippagePct,
+      idleAPerLiq: alloc.idleAPerLiq,
+      idleBPerLiq: alloc.idleBPerLiq,
       targetExtraRatioA: alloc.extraRatioA,
       targetExtraRatioB: alloc.extraRatioB,
       reserveIdleAToPosInB: alloc.reserveIdleAToPosInB,
       reserveIdleBToPosInB: alloc.reserveIdleBToPosInB
     });
 
-    const effectiveRedeployFix = (() => {
-      const scaled = scaleBigIntByFloat(swapPlan.redeployFixAmount, alloc.effectiveLpFrac);
-      return scaled > 0n ? scaled : 1n;
-    })();
+    // swapPlan already reserves exact per-coin pro-rata idle balances + safetyBufferPct
+    const effectiveRedeployFix = swapPlan.redeployFixAmount > 0n ? swapPlan.redeployFixAmount : 1n;
     const totalSharesBig = BigInt(vaultSnapshot.totalShares || 0n);
     const posLiqBig = BigInt(pos.liquidity || 0n);
 
     // Compute exact expected minted shares from on-chain liquidity delta formula: delta_liq * total_shares / liq_before
-    let expectedDeltaLiq = 0n;
-    if (swapPlan.redeployFixAmount > 0n && swapPlan.estimatedDeltaLiquidity > 0n) {
-      expectedDeltaLiq = (swapPlan.estimatedDeltaLiquidity * effectiveRedeployFix) / swapPlan.redeployFixAmount;
-    }
+    const expectedDeltaLiq = swapPlan.estimatedDeltaLiquidity;
     let sharesToMint;
     if (totalSharesBig > 0n && posLiqBig > 0n && expectedDeltaLiq > 0n) {
       sharesToMint = (totalSharesBig * expectedDeltaLiq) / posLiqBig;
       if (sharesToMint <= 0n) sharesToMint = 1n;
     } else {
       const rawPriceBPerA = Number(swapPlan.rawPriceBPerA || spotRawPriceBPerA);
-      const deployedLpValInB =
-        (Number(swapPlan.expectedDeployA) * rawPriceBPerA + Number(swapPlan.expectedDeployB)) * alloc.effectiveLpFrac;
+      const deployedLpValInB = Number(swapPlan.expectedDeployA) * rawPriceBPerA + Number(swapPlan.expectedDeployB);
       sharesToMint =
         totalSharesBig > 0n && alloc.vaultPosInB > 0
           ? BigInt(Math.max(1, Math.floor((Number(totalSharesBig) * deployedLpValInB) / alloc.vaultPosInB)))

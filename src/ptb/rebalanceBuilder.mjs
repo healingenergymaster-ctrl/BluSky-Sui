@@ -16,12 +16,6 @@ const isValidSuiObjectId = (id) => typeof id === 'string' && /^0x[0-9a-fA-F]{1,6
 const U64_MAX = 18446744073709551615n;
 const MIN_SQRT_PRICE_X64 = 4295048017n;
 const MAX_SQRT_PRICE_X64 = 79226673515401279992447579054n;
-const scaleBigIntByFloat = (valBig, frac) => {
-  const v = BigInt(valBig || 0n);
-  if (v <= 0n || !Number.isFinite(frac) || frac <= 0) return 0n;
-  const scaledBps = BigInt(Math.max(1, Math.floor(frac * 1_000_000)));
-  return (v * scaledBps) / 1_000_000n;
-};
 const clampSqrtLimit = (limit, a2b) => {
   if (limit === undefined || limit === null || limit === '') {
     return a2b ? MIN_SQRT_PRICE_X64 : MAX_SQRT_PRICE_X64;
@@ -575,21 +569,21 @@ export class RebalancePtbBuilder {
       feeRateBps: pool.feeRate || 500,
       safetyBufferPct: swapSafetyBufferPct,
       slippagePct: swapSlippagePct,
+      idleAPerLiq: alloc.idleAPerLiq,
+      idleBPerLiq: alloc.idleBPerLiq,
       targetExtraRatioA: alloc.extraRatioA,
       targetExtraRatioB: alloc.extraRatioB,
       reserveIdleAToPosInB: alloc.reserveIdleAToPosInB,
       reserveIdleBToPosInB: alloc.reserveIdleBToPosInB
     });
 
-    // Apply both swap safety buffer and LP fraction via pure BigInt math so desired amounts never exceed realized swap output
-    const postSwapBufferFactor = Math.max(0.5, 1 - swapSafetyBufferPct / 100);
-    const combinedScale = alloc.effectiveLpFrac * postSwapBufferFactor;
-    const desiredRawA = scaleBigIntByFloat(swapPlan.estimatedPostSwapA, combinedScale);
-    const desiredRawB = scaleBigIntByFloat(swapPlan.estimatedPostSwapB, combinedScale);
+    // swapPlan.expectedDeployA/B already reserve exact per-coin pro-rata idle balances + safetyBufferPct
+    const desiredRawA = swapPlan.expectedDeployA > 0n ? swapPlan.expectedDeployA : swapPlan.lpCapA;
+    const desiredRawB = swapPlan.expectedDeployB > 0n ? swapPlan.expectedDeployB : swapPlan.lpCapB;
 
     const totalSharesBig = BigInt(vaultSnapshot.totalShares || 0n);
     const posLiqBig = BigInt(pos.liquidity || 0n);
-    const expectedDeltaLiq = scaleBigIntByFloat(swapPlan.estimatedDeltaLiquidity, alloc.effectiveLpFrac);
+    const expectedDeltaLiq = swapPlan.estimatedDeltaLiquidity;
 
     let sharesToMint;
     if (totalSharesBig > 0n && posLiqBig > 0n && expectedDeltaLiq > 0n) {
@@ -597,8 +591,7 @@ export class RebalancePtbBuilder {
       if (sharesToMint <= 0n) sharesToMint = 1n;
     } else {
       const rawPriceBPerA = Number(swapPlan.rawPriceBPerA || spotRawPriceBPerA);
-      const deployedLpValInB =
-        (Number(swapPlan.expectedDeployA) * rawPriceBPerA + Number(swapPlan.expectedDeployB)) * alloc.effectiveLpFrac;
+      const deployedLpValInB = Number(swapPlan.expectedDeployA) * rawPriceBPerA + Number(swapPlan.expectedDeployB);
       sharesToMint =
         totalSharesBig > 0n && alloc.vaultPosInB > 0
           ? BigInt(Math.max(1, Math.floor((Number(totalSharesBig) * deployedLpValInB) / alloc.vaultPosInB)))
