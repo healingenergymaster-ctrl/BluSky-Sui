@@ -36,8 +36,8 @@ export class PositionMonitor {
     this.dnTurbosVaultStatus = null;
     this.dnVaults = {};
     this.dnTimers = {
-      dn_cetus005: { lastRehedgeAt: 0, lastHarvestAt: 0 },
-      dn_turbos005: { lastRehedgeAt: 0, lastHarvestAt: 0 }
+      dn_cetus005: { lastRehedgeAt: 0, lastRebalanceAt: 0, lastHarvestAt: 0, consecutiveErrors: 0, backoffUntil: 0, lastErrorMessage: null },
+      dn_turbos005: { lastRehedgeAt: 0, lastRebalanceAt: 0, lastHarvestAt: 0, consecutiveErrors: 0, backoffUntil: 0, lastErrorMessage: null }
     };
     this.operatorGasStatus = null;
     this.lastOperatorGasCheckAt = 0;
@@ -63,9 +63,11 @@ export class PositionMonitor {
         const prev = JSON.parse(fs.readFileSync(this.statusFilePath, 'utf8'));
         const cetusPrev = prev?.dnVaults?.dn_cetus005 || prev?.dnVault || null;
         if (cetusPrev?.lastRehedgeAt) this.dnTimers.dn_cetus005.lastRehedgeAt = new Date(cetusPrev.lastRehedgeAt).getTime() || 0;
+        if (cetusPrev?.lastRebalanceAt) this.dnTimers.dn_cetus005.lastRebalanceAt = new Date(cetusPrev.lastRebalanceAt).getTime() || 0;
         if (cetusPrev?.lastHarvestAt) this.dnTimers.dn_cetus005.lastHarvestAt = new Date(cetusPrev.lastHarvestAt).getTime() || 0;
         const turbosPrev = prev?.dnVaults?.dn_turbos005 || null;
         if (turbosPrev?.lastRehedgeAt) this.dnTimers.dn_turbos005.lastRehedgeAt = new Date(turbosPrev.lastRehedgeAt).getTime() || 0;
+        if (turbosPrev?.lastRebalanceAt) this.dnTimers.dn_turbos005.lastRebalanceAt = new Date(turbosPrev.lastRebalanceAt).getTime() || 0;
         if (turbosPrev?.lastHarvestAt) this.dnTimers.dn_turbos005.lastHarvestAt = new Date(turbosPrev.lastHarvestAt).getTime() || 0;
       }
     } catch {}
@@ -723,7 +725,14 @@ export class PositionMonitor {
     if (!dnCfg?.vaultObjectId || !dnCfg?.packageId) {
       return null;
     }
-    const timers = this.dnTimers[vaultKey] || (this.dnTimers[vaultKey] = { lastRehedgeAt: 0, lastHarvestAt: 0 });
+    const timers = this.dnTimers[vaultKey] || (this.dnTimers[vaultKey] = {
+      lastRehedgeAt: 0,
+      lastRebalanceAt: 0,
+      lastHarvestAt: 0,
+      consecutiveErrors: 0,
+      backoffUntil: 0,
+      lastErrorMessage: null
+    });
     const tag = dex === 'turbos' ? 'DN Turbos Keeper' : 'DN Cetus Keeper';
     try {
       const snap = await builder.getVaultSnapshot(dnCfg.vaultObjectId);
@@ -760,6 +769,10 @@ export class PositionMonitor {
 
       const now = Date.now();
       const cooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeCooldownMinutes || 15) * 60_000;
+      const urgentCooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeUrgentCooldownMinutes || 5) * 60_000;
+      const rebalanceCooldownMs = Number(SUI_CONFIG.dnVault?.rebalanceCooldownMinutes || 15) * 60_000;
+      const errorBackoffBaseMs = Number(SUI_CONFIG.dnVault?.errorBackoffBaseMinutes || 2) * 60_000;
+      const errorBackoffMaxMs = Number(SUI_CONFIG.dnVault?.errorBackoffMaxMinutes || 30) * 60_000;
       const harvestIntervalMs = Number(SUI_CONFIG.dnVault?.harvestIntervalHours || 6) * 3_600_000;
       const harvestMinFeeUsd = Number(SUI_CONFIG.dnVault?.harvestMinFeeUsd || 0.25);
       const poolOverride = dex === 'turbos'
@@ -767,79 +780,124 @@ export class PositionMonitor {
         : { cetusPoolId: snap.cetusPoolId };
 
       let lastError = null;
-      try {
-        if (snap.actions.shouldEmergencyDeleverage) {
-          const tx = await builder.buildEmergencyDeleverageTx({
-            callerAddress: ownerAddress,
-            vaultId: dnCfg.vaultObjectId,
-            ...poolOverride,
-            deleverageBps: 5000
-          });
-          const res = await executeTx(tx, 'EMERGENCY_DELEVERAGE');
-          actionTaken = `EMERGENCY_DELEVERAGE_${res.mode}`;
-          lastDigest = res.digest;
-          timers.lastRehedgeAt = now;
-          timers.lastHarvestAt = now;
-        } else if (!snap.paused && snap.hasPosition && dnCfg.operatorCapId) {
-          if (snap.actions.shouldRebalance) {
-            const { tx } = await builder.buildRebalanceRangeTx({
-              operatorAddress: ownerAddress,
-              vaultId: dnCfg.vaultObjectId,
-              operatorCapId: dnCfg.operatorCapId,
-              ...poolOverride
-            });
-            const res = await executeTx(tx, 'REBALANCE_RANGE');
-            actionTaken = `REBALANCE_${res.mode}`;
-            lastDigest = res.digest;
-            timers.lastRehedgeAt = now;
-            timers.lastHarvestAt = now;
-          } else if (snap.actions.shouldRehedge) {
-            const elapsed = now - timers.lastRehedgeAt;
-            if (!snap.actions.isUrgentRehedge && timers.lastRehedgeAt > 0 && elapsed < cooldownMs) {
-              cooldownRemainingSec = Math.ceil((cooldownMs - elapsed) / 1000);
-              actionTaken = 'COOLDOWN_HOLD';
+      const inErrorBackoff = timers.backoffUntil > now;
+      if (inErrorBackoff && !snap.actions.shouldEmergencyDeleverage) {
+        cooldownRemainingSec = Math.ceil((timers.backoffUntil - now) / 1000);
+        actionTaken = 'ERROR_BACKOFF';
+        lastError = timers.lastErrorMessage;
+      } else {
+        try {
+          if (snap.actions.shouldEmergencyDeleverage) {
+            if (inErrorBackoff) {
+              cooldownRemainingSec = Math.ceil((timers.backoffUntil - now) / 1000);
+              actionTaken = 'ERROR_BACKOFF';
+              lastError = timers.lastErrorMessage;
             } else {
-              const tx = await builder.buildRehedgeDeltaTx({
-                operatorAddress: ownerAddress,
-                vaultId: dnCfg.vaultObjectId,
-                operatorCapId: dnCfg.operatorCapId,
-                ...poolOverride
-              });
-              const res = await executeTx(tx, 'REHEDGE_DELTA');
-              actionTaken = `REHEDGE_${res.mode}`;
-              lastDigest = res.digest;
-              timers.lastRehedgeAt = now;
-              timers.lastHarvestAt = now;
-            }
-          } else if (snap.positionId && (timers.lastHarvestAt === 0 || (now - timers.lastHarvestAt) >= harvestIntervalMs)) {
-            const pendingFees = dex === 'turbos'
-              ? await this.turbosService
-                  .getVaultAccruedFees(null, snap.pool, null, ownerAddress, snap.innerPosition)
-                  .catch(() => null)
-              : await this.cetusService
-                  .getAccruedFees(snap.cetusPoolId, snap.positionId, snap.currentPrice)
-                  .catch(() => null);
-            const pendingUsd = Number(pendingFees?.totalFeesUsd || 0);
-            const overdue24h = timers.lastHarvestAt > 0 && (now - timers.lastHarvestAt) >= 24 * 3_600_000;
-            if (pendingUsd >= harvestMinFeeUsd || overdue24h) {
-              const tx = builder.buildHarvestFeesTx({
+              const tx = await builder.buildEmergencyDeleverageTx({
                 callerAddress: ownerAddress,
                 vaultId: dnCfg.vaultObjectId,
-                ...poolOverride
+                ...poolOverride,
+                deleverageBps: 5000
               });
-              const res = await executeTx(tx, 'HARVEST_FEES');
-              actionTaken = `HARVEST_${res.mode}`;
+              const res = await executeTx(tx, 'EMERGENCY_DELEVERAGE');
+              actionTaken = `EMERGENCY_DELEVERAGE_${res.mode}`;
               lastDigest = res.digest;
+              timers.lastRehedgeAt = now;
+              timers.lastRebalanceAt = now;
               timers.lastHarvestAt = now;
-            } else {
-              if (timers.lastHarvestAt === 0) timers.lastHarvestAt = now;
+              timers.consecutiveErrors = 0;
+              timers.backoffUntil = 0;
+              timers.lastErrorMessage = null;
+            }
+          } else if (!snap.paused && snap.hasPosition && dnCfg.operatorCapId) {
+            if (snap.actions.shouldRebalance) {
+              const requiredRebalCooldown = snap.actions.isRangeRebalanceNeeded ? urgentCooldownMs : rebalanceCooldownMs;
+              const elapsedRebal = now - (timers.lastRebalanceAt || 0);
+              if (timers.lastRebalanceAt > 0 && elapsedRebal < requiredRebalCooldown) {
+                cooldownRemainingSec = Math.ceil((requiredRebalCooldown - elapsedRebal) / 1000);
+                actionTaken = 'COOLDOWN_HOLD';
+              } else {
+                const { tx } = await builder.buildRebalanceRangeTx({
+                  operatorAddress: ownerAddress,
+                  vaultId: dnCfg.vaultObjectId,
+                  operatorCapId: dnCfg.operatorCapId,
+                  ...poolOverride
+                });
+                const label = snap.actions.shouldRebalanceForHf && !snap.actions.isRangeRebalanceNeeded
+                  ? 'REBALANCE_HF_RESET'
+                  : 'REBALANCE_RANGE';
+                const res = await executeTx(tx, label);
+                actionTaken = `${label}_${res.mode}`;
+                lastDigest = res.digest;
+                timers.lastRebalanceAt = now;
+                timers.lastRehedgeAt = now;
+                timers.lastHarvestAt = now;
+                timers.consecutiveErrors = 0;
+                timers.backoffUntil = 0;
+                timers.lastErrorMessage = null;
+              }
+            } else if (snap.actions.shouldRehedge) {
+              const elapsed = now - timers.lastRehedgeAt;
+              const effectiveCooldownMs = snap.actions.isUrgentRehedge ? urgentCooldownMs : cooldownMs;
+              if (timers.lastRehedgeAt > 0 && elapsed < effectiveCooldownMs) {
+                cooldownRemainingSec = Math.ceil((effectiveCooldownMs - elapsed) / 1000);
+                actionTaken = 'COOLDOWN_HOLD';
+              } else {
+                const tx = await builder.buildRehedgeDeltaTx({
+                  operatorAddress: ownerAddress,
+                  vaultId: dnCfg.vaultObjectId,
+                  operatorCapId: dnCfg.operatorCapId,
+                  ...poolOverride
+                });
+                const res = await executeTx(tx, 'REHEDGE_DELTA');
+                actionTaken = `REHEDGE_${res.mode}`;
+                lastDigest = res.digest;
+                timers.lastRehedgeAt = now;
+                timers.lastHarvestAt = now;
+                timers.consecutiveErrors = 0;
+                timers.backoffUntil = 0;
+                timers.lastErrorMessage = null;
+              }
+            } else if (snap.positionId && (timers.lastHarvestAt === 0 || (now - timers.lastHarvestAt) >= harvestIntervalMs)) {
+              const pendingFees = dex === 'turbos'
+                ? await this.turbosService
+                    .getVaultAccruedFees(null, snap.pool, null, ownerAddress, snap.innerPosition)
+                    .catch(() => null)
+                : await this.cetusService
+                    .getAccruedFees(snap.cetusPoolId, snap.positionId, snap.currentPrice)
+                    .catch(() => null);
+              const pendingUsd = Number(pendingFees?.totalFeesUsd || 0);
+              const overdue24h = timers.lastHarvestAt > 0 && (now - timers.lastHarvestAt) >= 24 * 3_600_000;
+              if (pendingUsd >= harvestMinFeeUsd || overdue24h) {
+                const tx = builder.buildHarvestFeesTx({
+                  callerAddress: ownerAddress,
+                  vaultId: dnCfg.vaultObjectId,
+                  ...poolOverride
+                });
+                const res = await executeTx(tx, 'HARVEST_FEES');
+                actionTaken = `HARVEST_${res.mode}`;
+                lastDigest = res.digest;
+                timers.lastHarvestAt = now;
+                timers.consecutiveErrors = 0;
+                timers.backoffUntil = 0;
+                timers.lastErrorMessage = null;
+              } else {
+                if (timers.lastHarvestAt === 0) timers.lastHarvestAt = now;
+              }
             }
           }
+        } catch (execErr) {
+          actionTaken = 'KEEPER_ERROR';
+          lastError = execErr.message;
+          timers.consecutiveErrors = (timers.consecutiveErrors || 0) + 1;
+          const backoffMs = snap.actions.shouldEmergencyDeleverage
+            ? 60_000
+            : Math.min(errorBackoffMaxMs, errorBackoffBaseMs * (2 ** Math.min(6, timers.consecutiveErrors - 1)));
+          timers.backoffUntil = now + backoffMs;
+          timers.lastErrorMessage = execErr.message;
+          cooldownRemainingSec = Math.ceil(backoffMs / 1000);
+          console.warn(`⚠️ [${tag} Action] ${execErr.message} (backoff ${cooldownRemainingSec}s)`);
         }
-      } catch (execErr) {
-        actionTaken = 'KEEPER_ERROR';
-        lastError = execErr.message;
-        console.warn(`⚠️ [${tag} Action] ${execErr.message}`);
       }
 
       return {
@@ -849,7 +907,9 @@ export class PositionMonitor {
         lastDigest,
         lastError,
         cooldownRemainingSec,
+        consecutiveErrors: timers.consecutiveErrors || 0,
         lastRehedgeAt: timers.lastRehedgeAt ? new Date(timers.lastRehedgeAt).toISOString() : null,
+        lastRebalanceAt: timers.lastRebalanceAt ? new Date(timers.lastRebalanceAt).toISOString() : null,
         lastHarvestAt: timers.lastHarvestAt ? new Date(timers.lastHarvestAt).toISOString() : null,
         operatorGas,
         checkedAt: new Date().toISOString()

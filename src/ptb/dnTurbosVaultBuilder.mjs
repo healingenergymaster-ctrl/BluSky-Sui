@@ -222,22 +222,51 @@ export class DnTurbosVaultPtbBuilder {
     const rehedgeUrgentDriftPct = Number(dnCfgTuning.rehedgeUrgentDriftPct || 15.0);
     const rehedgeUrgentHf = Number(dnCfgTuning.rehedgeUrgentHf || 1.6);
     const rehedgeCooldownMinutes = Number(dnCfgTuning.rehedgeCooldownMinutes || 15);
+    const rehedgeUrgentCooldownMinutes = Number(dnCfgTuning.rehedgeUrgentCooldownMinutes || 5);
 
-    const shouldEmergencyDeleverage = Number.isFinite(naviPos.healthFactor) && naviPos.healthFactor < emergencyHf;
-    const shouldRebalance = Boolean(rangeMetrics?.isDriftTriggered);
-    const isUrgentRehedge = !shouldEmergencyDeleverage
+    const currentHf = naviPos.healthFactor;
+    const hasDebt = debtUsd > 0 && naviPos.usdcCollateral > 0 && Number.isFinite(currentHf);
+    const effectiveLt = hasDebt ? (currentHf * debtUsd) / naviPos.usdcCollateral : 0.85;
+    let projectedPostRehedgeHf = currentHf;
+    if (hasDebt && Math.abs(netDeltaUsd) > 0) {
+      if (netDeltaSui > 0) {
+        // Net long SUI: rehedge_delta swaps SUI->USDC, supplies collateral, borrows SUI (lowers HF)
+        projectedPostRehedgeHf = ((naviPos.usdcCollateral + netDeltaUsd) * effectiveLt) / (debtUsd + netDeltaUsd);
+      } else {
+        // Net short SUI: rehedge_delta withdraws collateral, buys SUI, repays debt (raises HF)
+        const newDebt = debtUsd - Math.abs(netDeltaUsd);
+        const newColl = Math.max(0, naviPos.usdcCollateral - Math.abs(netDeltaUsd));
+        projectedPostRehedgeHf = newDebt > 1e-6 ? (newColl * effectiveLt) / newDebt : Infinity;
+      }
+    }
+
+    const hfSafeFloor = minHf + 0.03; // 1.53x cushion above on-chain 1.50x min_health_factor guard
+    const shouldEmergencyDeleverage = Number.isFinite(currentHf) && currentHf < emergencyHf;
+    const isRangeRebalanceNeeded = Boolean(rangeMetrics?.isDriftTriggered);
+    const isRegularDrift = deltaDriftPct >= rehedgeDriftPct && Math.abs(netDeltaSui) >= rehedgeMinSui;
+    const isUrgentDrift = deltaDriftPct >= rehedgeUrgentDriftPct && Math.abs(netDeltaSui) >= rehedgeMinSui;
+    // Urgent HF rehedge ONLY applies when netDeltaSui < 0 (repaying SUI debt RAISES HF).
+    // When netDeltaSui > 0, borrowing more SUI lowers HF and can abort with EHealthFactorTooLow (114).
+    const isUrgentHfRecoveryViaRehedge = Number.isFinite(currentHf)
+      && currentHf < rehedgeUrgentHf
+      && netDeltaSui <= -rehedgeMinSui;
+
+    const wantsDeltaAction = !shouldEmergencyDeleverage
       && hasPosition
-      && Math.abs(netDeltaSui) >= 0.5
-      && (
-        deltaDriftPct >= rehedgeUrgentDriftPct
-        || (Number.isFinite(naviPos.healthFactor) && naviPos.healthFactor < rehedgeUrgentHf)
-      );
-    const shouldRehedge = !shouldEmergencyDeleverage
+      && (isRegularDrift || isUrgentDrift || isUrgentHfRecoveryViaRehedge);
+    const rehedgeWouldBreachHf = netDeltaSui > 0
+      && Number.isFinite(projectedPostRehedgeHf)
+      && projectedPostRehedgeHf < hfSafeFloor;
+    const hfNeedsRebalanceReset = !shouldEmergencyDeleverage
       && hasPosition
-      && (
-        isUrgentRehedge
-        || (deltaDriftPct >= rehedgeDriftPct && Math.abs(netDeltaSui) >= rehedgeMinSui)
-      );
+      && Number.isFinite(currentHf)
+      && currentHf < hfSafeFloor
+      && (!Number.isFinite(projectedPostRehedgeHf) || projectedPostRehedgeHf < hfSafeFloor);
+
+    const shouldRebalanceForHf = (wantsDeltaAction && rehedgeWouldBreachHf) || hfNeedsRebalanceReset;
+    const shouldRebalance = !shouldEmergencyDeleverage && hasPosition && (isRangeRebalanceNeeded || shouldRebalanceForHf);
+    const isUrgentRehedge = !shouldRebalance && wantsDeltaAction && (isUrgentDrift || isUrgentHfRecoveryViaRehedge);
+    const shouldRehedge = !shouldRebalance && wantsDeltaAction;
 
     const collWeight = navUsd > 0 ? naviPos.usdcCollateral / navUsd : 0.6667;
     const debtWeight = navUsd > 0 ? debtUsd / navUsd : 0.3333;
@@ -311,6 +340,7 @@ export class DnTurbosVaultPtbBuilder {
       },
       health: {
         healthFactor: Number.isFinite(naviPos.healthFactor) ? Math.round(naviPos.healthFactor * 1000) / 1000 : null,
+        projectedPostRehedgeHf: Number.isFinite(projectedPostRehedgeHf) ? Math.round(projectedPostRehedgeHf * 1000) / 1000 : null,
         healthFactorRay: naviPos.healthFactorRay,
         minHealthFactor: minHf,
         emergencyHfThreshold: emergencyHf,
@@ -325,6 +355,9 @@ export class DnTurbosVaultPtbBuilder {
       actions: {
         shouldEmergencyDeleverage,
         shouldRebalance,
+        isRangeRebalanceNeeded,
+        shouldRebalanceForHf,
+        rehedgeWouldBreachHf,
         shouldRehedge,
         isUrgentRehedge
       },
@@ -333,7 +366,8 @@ export class DnTurbosVaultPtbBuilder {
         minSui: rehedgeMinSui,
         urgentDriftPct: rehedgeUrgentDriftPct,
         urgentHf: rehedgeUrgentHf,
-        cooldownMinutes: rehedgeCooldownMinutes
+        cooldownMinutes: rehedgeCooldownMinutes,
+        urgentCooldownMinutes: rehedgeUrgentCooldownMinutes
       },
       pool
     };
