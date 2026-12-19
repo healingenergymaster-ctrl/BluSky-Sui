@@ -36,9 +36,10 @@ export class PositionMonitor {
     this.dnTurbosVaultStatus = null;
     this.dnVaults = {};
     this.dnTimers = {
-      dn_cetus005: { lastRehedgeAt: 0, lastRebalanceAt: 0, lastHarvestAt: 0, consecutiveErrors: 0, backoffUntil: 0, lastErrorMessage: null },
-      dn_turbos005: { lastRehedgeAt: 0, lastRebalanceAt: 0, lastHarvestAt: 0, consecutiveErrors: 0, backoffUntil: 0, lastErrorMessage: null }
+      dn_cetus005: { lastRehedgeAt: 0, lastRebalanceAt: 0, lastHarvestAt: 0, rangeDriftSince: 0, consecutiveErrors: 0, backoffUntil: 0, lastErrorMessage: null },
+      dn_turbos005: { lastRehedgeAt: 0, lastRebalanceAt: 0, lastHarvestAt: 0, rangeDriftSince: 0, consecutiveErrors: 0, backoffUntil: 0, lastErrorMessage: null }
     };
+    this.clmmDriftTimers = {};
     this.operatorGasStatus = null;
     this.lastOperatorGasCheckAt = 0;
 
@@ -315,39 +316,57 @@ export class PositionMonitor {
     let actionTaken = 'HOLD';
     let executionResult = null;
     let targetRange = null;
+    let confirmRemainingSec = 0;
+
+    const nowMs = Date.now();
+    const clmmConfirmMs = Math.max(0, Number(SUI_CONFIG.strategy.rebalanceConfirmMinutes ?? 30)) * 60_000;
+    const clmmTimer = this.clmmDriftTimers[vaultCfg.key] || (this.clmmDriftTimers[vaultCfg.key] = { driftSince: 0 });
 
     if (analysis.shouldRebalance) {
-      const poolIsCoinASui = analysis.pool.isCoinASui !== undefined
-        ? Boolean(analysis.pool.isCoinASui)
-        : Boolean(vaultCfg.isCoinASui);
-      const decA = analysis.pool.decimalsA || (poolIsCoinASui ? SUI_CONFIG.decimals.SUI : SUI_CONFIG.decimals.USDC);
-      const decB = analysis.pool.decimalsB || (poolIsCoinASui ? SUI_CONFIG.decimals.USDC : SUI_CONFIG.decimals.SUI);
-
-      targetRange = computeTargetTickRange(
-        analysis.pool.currentPrice,
-        SUI_CONFIG.strategy.targetBandWidthPct,
-        analysis.pool.tickSpacing || vaultCfg.tickSpacing || 10,
-        decA,
-        decB,
-        poolIsCoinASui
-      );
-      executionResult = await this._rebalanceLiveVault(vaultCfg, liveVaultSnapshot, analysis, targetRange, ownerAddress);
-      actionTaken = executionResult.mode === 'LIVE' ? 'REBALANCED_LIVE' : 'REBALANCED_SIMULATED';
-
-      if (executionResult.mode === 'LIVE') {
-        this.liveEvents.unshift({
-          id: executionResult.digest || `reb_${Date.now()}`,
-          type: 'REBALANCE',
-          vaultKey: vaultCfg.key,
-          vaultLabel: vaultCfg.shortLabel,
-          txDigest: executionResult.digest || null,
-          oldRange: `$${analysis.rangeMetrics.priceLower.toFixed(4)} - $${analysis.rangeMetrics.priceUpper.toFixed(4)}`,
-          newRange: `$${targetRange.targetLowerPrice.toFixed(4)} - $${targetRange.targetUpperPrice.toFixed(4)}`,
-          costUsd: 0.008,
-          timestamp
-        });
-        if (this.liveEvents.length > 20) this.liveEvents.pop();
+      if (clmmConfirmMs > 0) {
+        if (!clmmTimer.driftSince) clmmTimer.driftSince = nowMs;
+        const heldMs = nowMs - clmmTimer.driftSince;
+        if (heldMs < clmmConfirmMs) {
+          confirmRemainingSec = Math.ceil((clmmConfirmMs - heldMs) / 1000);
+          actionTaken = 'REBALANCE_CONFIRM_WAIT';
+        }
       }
+      if (actionTaken !== 'REBALANCE_CONFIRM_WAIT') {
+        const poolIsCoinASui = analysis.pool.isCoinASui !== undefined
+          ? Boolean(analysis.pool.isCoinASui)
+          : Boolean(vaultCfg.isCoinASui);
+        const decA = analysis.pool.decimalsA || (poolIsCoinASui ? SUI_CONFIG.decimals.SUI : SUI_CONFIG.decimals.USDC);
+        const decB = analysis.pool.decimalsB || (poolIsCoinASui ? SUI_CONFIG.decimals.USDC : SUI_CONFIG.decimals.SUI);
+
+        targetRange = computeTargetTickRange(
+          analysis.pool.currentPrice,
+          SUI_CONFIG.strategy.targetBandWidthPct,
+          analysis.pool.tickSpacing || vaultCfg.tickSpacing || 10,
+          decA,
+          decB,
+          poolIsCoinASui
+        );
+        executionResult = await this._rebalanceLiveVault(vaultCfg, liveVaultSnapshot, analysis, targetRange, ownerAddress);
+        actionTaken = executionResult.mode === 'LIVE' ? 'REBALANCED_LIVE' : 'REBALANCED_SIMULATED';
+        clmmTimer.driftSince = 0;
+
+        if (executionResult.mode === 'LIVE') {
+          this.liveEvents.unshift({
+            id: executionResult.digest || `reb_${Date.now()}`,
+            type: 'REBALANCE',
+            vaultKey: vaultCfg.key,
+            vaultLabel: vaultCfg.shortLabel,
+            txDigest: executionResult.digest || null,
+            oldRange: `$${analysis.rangeMetrics.priceLower.toFixed(4)} - $${analysis.rangeMetrics.priceUpper.toFixed(4)}`,
+            newRange: `$${targetRange.targetLowerPrice.toFixed(4)} - $${targetRange.targetUpperPrice.toFixed(4)}`,
+            costUsd: 0.008,
+            timestamp
+          });
+          if (this.liveEvents.length > 20) this.liveEvents.pop();
+        }
+      }
+    } else {
+      clmmTimer.driftSince = 0;
     }
 
     this.vaultStatuses[vaultCfg.key] = {
@@ -360,6 +379,7 @@ export class PositionMonitor {
       progressPct: analysis.rangeMetrics.progressPct,
       feesUsd: resolvedFees.totalFeesUsd,
       actionTaken,
+      confirmRemainingSec,
       lastDigest: executionResult?.digest || this.vaultStatuses[vaultCfg.key]?.lastDigest || null,
       updatedAt: timestamp
     };
@@ -729,6 +749,7 @@ export class PositionMonitor {
       lastRehedgeAt: 0,
       lastRebalanceAt: 0,
       lastHarvestAt: 0,
+      rangeDriftSince: 0,
       consecutiveErrors: 0,
       backoffUntil: 0,
       lastErrorMessage: null
@@ -768,9 +789,10 @@ export class PositionMonitor {
       };
 
       const now = Date.now();
-      const cooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeCooldownMinutes || 15) * 60_000;
-      const urgentCooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeUrgentCooldownMinutes || 5) * 60_000;
-      const rebalanceCooldownMs = Number(SUI_CONFIG.dnVault?.rebalanceCooldownMinutes || 15) * 60_000;
+      const cooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeCooldownMinutes || 60) * 60_000;
+      const urgentCooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeUrgentCooldownMinutes || 20) * 60_000;
+      const rebalanceCooldownMs = Number(SUI_CONFIG.dnVault?.rebalanceCooldownMinutes || 60) * 60_000;
+      const rangeConfirmMs = Math.max(0, Number(SUI_CONFIG.dnVault?.rebalanceConfirmMinutes ?? 30)) * 60_000;
       const errorBackoffBaseMs = Number(SUI_CONFIG.dnVault?.errorBackoffBaseMinutes || 2) * 60_000;
       const errorBackoffMaxMs = Number(SUI_CONFIG.dnVault?.errorBackoffMaxMinutes || 30) * 60_000;
       const harvestIntervalMs = Number(SUI_CONFIG.dnVault?.harvestIntervalHours || 6) * 3_600_000;
@@ -778,6 +800,10 @@ export class PositionMonitor {
       const poolOverride = dex === 'turbos'
         ? { turbosPoolId: snap.turbosPoolId, feeType: snap.feeType }
         : { cetusPoolId: snap.cetusPoolId };
+
+      if (!snap.actions.isRangeRebalanceNeeded) {
+        timers.rangeDriftSince = 0;
+      }
 
       let lastError = null;
       const inErrorBackoff = timers.backoffUntil > now;
@@ -805,36 +831,51 @@ export class PositionMonitor {
               timers.lastRehedgeAt = now;
               timers.lastRebalanceAt = now;
               timers.lastHarvestAt = now;
+              timers.rangeDriftSince = 0;
               timers.consecutiveErrors = 0;
               timers.backoffUntil = 0;
               timers.lastErrorMessage = null;
             }
           } else if (!snap.paused && snap.hasPosition && dnCfg.operatorCapId) {
             if (snap.actions.shouldRebalance) {
-              const requiredRebalCooldown = snap.actions.isRangeRebalanceNeeded ? urgentCooldownMs : rebalanceCooldownMs;
-              const elapsedRebal = now - (timers.lastRebalanceAt || 0);
-              if (timers.lastRebalanceAt > 0 && elapsedRebal < requiredRebalCooldown) {
-                cooldownRemainingSec = Math.ceil((requiredRebalCooldown - elapsedRebal) / 1000);
-                actionTaken = 'COOLDOWN_HOLD';
-              } else {
-                const { tx } = await builder.buildRebalanceRangeTx({
-                  operatorAddress: ownerAddress,
-                  vaultId: dnCfg.vaultObjectId,
-                  operatorCapId: dnCfg.operatorCapId,
-                  ...poolOverride
-                });
-                const label = snap.actions.shouldRebalanceForHf && !snap.actions.isRangeRebalanceNeeded
-                  ? 'REBALANCE_HF_RESET'
-                  : 'REBALANCE_RANGE';
-                const res = await executeTx(tx, label);
-                actionTaken = `${label}_${res.mode}`;
-                lastDigest = res.digest;
-                timers.lastRebalanceAt = now;
-                timers.lastRehedgeAt = now;
-                timers.lastHarvestAt = now;
-                timers.consecutiveErrors = 0;
-                timers.backoffUntil = 0;
-                timers.lastErrorMessage = null;
+              const isPureRangeRebal = snap.actions.isRangeRebalanceNeeded && !snap.actions.shouldRebalanceForHf;
+              let waitingRangeConfirm = false;
+              if (isPureRangeRebal && rangeConfirmMs > 0) {
+                if (!timers.rangeDriftSince) timers.rangeDriftSince = now;
+                const driftHeldMs = now - timers.rangeDriftSince;
+                if (driftHeldMs < rangeConfirmMs) {
+                  cooldownRemainingSec = Math.ceil((rangeConfirmMs - driftHeldMs) / 1000);
+                  actionTaken = 'REBALANCE_CONFIRM_WAIT';
+                  waitingRangeConfirm = true;
+                }
+              }
+              if (!waitingRangeConfirm) {
+                const requiredRebalCooldown = snap.actions.isRangeRebalanceNeeded ? urgentCooldownMs : rebalanceCooldownMs;
+                const elapsedRebal = now - (timers.lastRebalanceAt || 0);
+                if (timers.lastRebalanceAt > 0 && elapsedRebal < requiredRebalCooldown) {
+                  cooldownRemainingSec = Math.ceil((requiredRebalCooldown - elapsedRebal) / 1000);
+                  actionTaken = 'COOLDOWN_HOLD';
+                } else {
+                  const { tx } = await builder.buildRebalanceRangeTx({
+                    operatorAddress: ownerAddress,
+                    vaultId: dnCfg.vaultObjectId,
+                    operatorCapId: dnCfg.operatorCapId,
+                    ...poolOverride
+                  });
+                  const label = snap.actions.shouldRebalanceForHf && !snap.actions.isRangeRebalanceNeeded
+                    ? 'REBALANCE_HF_RESET'
+                    : 'REBALANCE_RANGE';
+                  const res = await executeTx(tx, label);
+                  actionTaken = `${label}_${res.mode}`;
+                  lastDigest = res.digest;
+                  timers.lastRebalanceAt = now;
+                  timers.lastRehedgeAt = now;
+                  timers.lastHarvestAt = now;
+                  timers.rangeDriftSince = 0;
+                  timers.consecutiveErrors = 0;
+                  timers.backoffUntil = 0;
+                  timers.lastErrorMessage = null;
+                }
               }
             } else if (snap.actions.shouldRehedge) {
               const elapsed = now - timers.lastRehedgeAt;

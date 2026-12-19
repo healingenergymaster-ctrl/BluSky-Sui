@@ -65,14 +65,18 @@ export const SUI_CONFIG = {
     turbosPoolId: process.env.DN_TURBOS_POOL_ID || '0x0df4f02d0e210169cb6d5aabd03c3058328c06f2c4dbb0804faa041159c78443',
     turbosFeeType: process.env.DN_TURBOS_FEE_TYPE || '0x91bfbc386a41afcfd9b2533058d7e915a1d3829089cc268ff4333d54d6339ca1::fee500bps::FEE500BPS',
     upgradeCap: process.env.DN_VAULT_UPGRADE_CAP || '',
-    // Keeper tuning: prevent gas burn & micro-churn while keeping urgent drift/HF safe
-    rehedgeDriftPct: Number(process.env.DN_REHEDGE_DRIFT_PCT || 8.0),
-    rehedgeMinSui: Number(process.env.DN_REHEDGE_MIN_SUI || 1.5),
-    rehedgeUrgentDriftPct: Number(process.env.DN_REHEDGE_URGENT_DRIFT_PCT || 15.0),
-    rehedgeUrgentHf: Number(process.env.DN_REHEDGE_URGENT_HF || 1.6),
-    rehedgeCooldownMinutes: Number(process.env.DN_REHEDGE_COOLDOWN_MINUTES || 15),
-    rehedgeUrgentCooldownMinutes: Number(process.env.DN_REHEDGE_URGENT_COOLDOWN_MINUTES || 5),
-    rebalanceCooldownMinutes: Number(process.env.DN_REBALANCE_COOLDOWN_MINUTES || 15),
+    // Keeper tuning: prevent gas burn & whipsaw churn while keeping HF & drift safe
+    targetBandWidthPct: Number(process.env.DN_TARGET_BAND_WIDTH_PCT || 22),
+    rangeDriftThresholdPct: Number(process.env.DN_RANGE_DRIFT_THRESHOLD_PCT || 10),
+    rebalanceConfirmMinutes: Number(process.env.DN_REBALANCE_CONFIRM_MINUTES || 30),
+    rehedgeDriftPct: Number(process.env.DN_REHEDGE_DRIFT_PCT || 22.0),
+    rehedgeMinNavDeltaPct: Number(process.env.DN_REHEDGE_MIN_NAV_DELTA_PCT || 6.0),
+    rehedgeMinSui: Number(process.env.DN_REHEDGE_MIN_SUI || 2.0),
+    rehedgeUrgentDriftPct: Number(process.env.DN_REHEDGE_URGENT_DRIFT_PCT || 35.0),
+    rehedgeUrgentHf: Number(process.env.DN_REHEDGE_URGENT_HF || 1.58),
+    rehedgeCooldownMinutes: Number(process.env.DN_REHEDGE_COOLDOWN_MINUTES || 60),
+    rehedgeUrgentCooldownMinutes: Number(process.env.DN_REHEDGE_URGENT_COOLDOWN_MINUTES || 20),
+    rebalanceCooldownMinutes: Number(process.env.DN_REBALANCE_COOLDOWN_MINUTES || 60),
     errorBackoffBaseMinutes: Number(process.env.DN_ERROR_BACKOFF_BASE_MINUTES || 2),
     errorBackoffMaxMinutes: Number(process.env.DN_ERROR_BACKOFF_MAX_MINUTES || 30),
     harvestIntervalHours: Number(process.env.DN_HARVEST_INTERVAL_HOURS || 6),
@@ -108,9 +112,11 @@ export const SUI_CONFIG = {
   // Strategy Parameters
   strategy: {
     // Trigger rebalance when price is within X% of the range boundaries
-    driftThresholdPct: Number(process.env.DRIFT_THRESHOLD_PCT || 15),
-    // Target width for new positions: e.g. 10 means ±10% around current spot price
-    targetBandWidthPct: Number(process.env.TARGET_BAND_WIDTH_PCT || 10),
+    driftThresholdPct: Number(process.env.DRIFT_THRESHOLD_PCT || 10),
+    // Target width for new CLMM-only positions: e.g. 18 means ±18% around current spot price
+    targetBandWidthPct: Number(process.env.TARGET_BAND_WIDTH_PCT || 18),
+    // Require sustained boundary/out-of-range breach before rebalancing (anti-wick protection)
+    rebalanceConfirmMinutes: Number(process.env.REBALANCE_CONFIRM_MINUTES || 30),
     // Minimum accrued fees (USD) before auto-compounding / rebalancing is triggered
     minFeesBeforeRebalanceUsd: Number(process.env.MIN_FEES_BEFORE_REBALANCE_USD || 10.0),
     // Max rebalance cost ratio: gas + swap slippage must not exceed 20% of accrued fees

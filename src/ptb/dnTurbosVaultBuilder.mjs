@@ -179,11 +179,12 @@ export class DnTurbosVaultPtbBuilder {
       );
       lpSui = Number(amounts.amountA || 0n) / 1e9;
       lpUsdc = Number(amounts.amountB || 0n) / 1e6;
+      const dnRangeDriftPct = Number(SUI_CONFIG.dnVault?.rangeDriftThresholdPct || 10);
       rangeMetrics = calculateRangeMetrics(
         currentPrice,
         lowerTick,
         upperTick,
-        SUI_CONFIG.strategy.driftThresholdPct,
+        dnRangeDriftPct,
         pool.decimalsA ?? 9,
         pool.decimalsB ?? 6,
         true
@@ -217,12 +218,17 @@ export class DnTurbosVaultPtbBuilder {
     const maxTvlUsdc = Number(core.max_tvl_quote || 0) / 1e6;
 
     const dnCfgTuning = SUI_CONFIG.dnVault || {};
-    const rehedgeDriftPct = Number(dnCfgTuning.rehedgeDriftPct || 8.0);
-    const rehedgeMinSui = Number(dnCfgTuning.rehedgeMinSui || 1.5);
-    const rehedgeUrgentDriftPct = Number(dnCfgTuning.rehedgeUrgentDriftPct || 15.0);
-    const rehedgeUrgentHf = Number(dnCfgTuning.rehedgeUrgentHf || 1.6);
-    const rehedgeCooldownMinutes = Number(dnCfgTuning.rehedgeCooldownMinutes || 15);
-    const rehedgeUrgentCooldownMinutes = Number(dnCfgTuning.rehedgeUrgentCooldownMinutes || 5);
+    const targetBandWidthPct = Number(dnCfgTuning.targetBandWidthPct || 22);
+    const rangeDriftThresholdPct = Number(dnCfgTuning.rangeDriftThresholdPct || 10);
+    const rebalanceConfirmMinutes = Number(dnCfgTuning.rebalanceConfirmMinutes || 30);
+    const rehedgeDriftPct = Number(dnCfgTuning.rehedgeDriftPct || 22.0);
+    const rehedgeMinNavDeltaPct = Number(dnCfgTuning.rehedgeMinNavDeltaPct || 6.0);
+    const rehedgeMinSui = Number(dnCfgTuning.rehedgeMinSui || 2.0);
+    const rehedgeUrgentDriftPct = Number(dnCfgTuning.rehedgeUrgentDriftPct || 35.0);
+    const rehedgeUrgentHf = Number(dnCfgTuning.rehedgeUrgentHf || 1.58);
+    const rehedgeCooldownMinutes = Number(dnCfgTuning.rehedgeCooldownMinutes || 60);
+    const rehedgeUrgentCooldownMinutes = Number(dnCfgTuning.rehedgeUrgentCooldownMinutes || 20);
+    const netDeltaNavPct = navUsd > 0 ? (Math.abs(netDeltaUsd) / navUsd) * 100 : 0;
 
     const currentHf = naviPos.healthFactor;
     const hasDebt = debtUsd > 0 && naviPos.usdcCollateral > 0 && Number.isFinite(currentHf);
@@ -243,8 +249,13 @@ export class DnTurbosVaultPtbBuilder {
     const hfSafeFloor = minHf + 0.03; // 1.53x cushion above on-chain 1.50x min_health_factor guard
     const shouldEmergencyDeleverage = Number.isFinite(currentHf) && currentHf < emergencyHf;
     const isRangeRebalanceNeeded = Boolean(rangeMetrics?.isDriftTriggered);
-    const isRegularDrift = deltaDriftPct >= rehedgeDriftPct && Math.abs(netDeltaSui) >= rehedgeMinSui;
-    const isUrgentDrift = deltaDriftPct >= rehedgeUrgentDriftPct && Math.abs(netDeltaSui) >= rehedgeMinSui;
+    // Require meaningful NAV-level delta exposure (>= rehedgeMinNavDeltaPct) to stop buy-high/sell-low micro-whipsaws
+    const isRegularDrift = deltaDriftPct >= rehedgeDriftPct
+      && netDeltaNavPct >= rehedgeMinNavDeltaPct
+      && Math.abs(netDeltaSui) >= rehedgeMinSui;
+    const isUrgentDrift = deltaDriftPct >= rehedgeUrgentDriftPct
+      && netDeltaNavPct >= Math.max(rehedgeMinNavDeltaPct, 10.0)
+      && Math.abs(netDeltaSui) >= rehedgeMinSui;
     // Urgent HF rehedge ONLY applies when netDeltaSui < 0 (repaying SUI debt RAISES HF).
     // When netDeltaSui > 0, borrowing more SUI lowers HF and can abort with EHealthFactorTooLow (114).
     const isUrgentHfRecoveryViaRehedge = Number.isFinite(currentHf)
@@ -336,6 +347,7 @@ export class DnTurbosVaultPtbBuilder {
         shortSui: Math.round(shortSui * 10000) / 10000,
         netDeltaSui: Math.round(netDeltaSui * 10000) / 10000,
         netDeltaUsd: Math.round(netDeltaUsd * 10000) / 10000,
+        netDeltaNavPct: Math.round(netDeltaNavPct * 100) / 100,
         deltaDriftPct: Math.round(deltaDriftPct * 100) / 100
       },
       health: {
@@ -362,7 +374,11 @@ export class DnTurbosVaultPtbBuilder {
         isUrgentRehedge
       },
       rehedgeConfig: {
+        targetBandWidthPct,
+        rangeDriftThresholdPct,
+        rebalanceConfirmMinutes,
         driftPct: rehedgeDriftPct,
+        minNavDeltaPct: rehedgeMinNavDeltaPct,
         minSui: rehedgeMinSui,
         urgentDriftPct: rehedgeUrgentDriftPct,
         urgentHf: rehedgeUrgentHf,
@@ -726,7 +742,7 @@ export class DnTurbosVaultPtbBuilder {
     newLowerTick = null,
     newUpperTick = null,
     targetLpQuoteRaw = null,
-    bandWidthPct = SUI_CONFIG.strategy.targetBandWidthPct || 10,
+    bandWidthPct = SUI_CONFIG.dnVault?.targetBandWidthPct || 22,
     includePythVaa = false,
     packageId,
     callPackageId

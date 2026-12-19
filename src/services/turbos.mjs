@@ -522,13 +522,35 @@ export class TurbosService {
           }).catch(() => null)
         ]);
 
-        const tl = lowerDf?.dynamicField?.value?.json;
-        const tu = upperDf?.dynamicField?.value?.json;
+        const decodeTickFees = (df) => {
+          const val = df?.dynamicField?.value;
+          if (!val) return null;
+          if (val.json) {
+            return {
+              outA: BigInt(val.json.fee_growth_outside_a || '0'),
+              outB: BigInt(val.json.fee_growth_outside_b || '0')
+            };
+          }
+          const raw = val.bcs;
+          if (!raw) return null;
+          const bytes = raw instanceof Uint8Array ? raw : Uint8Array.from(Object.values(raw));
+          if (bytes.length < 96) return null;
+          // Turbos pool::Tick BCS layout: id(32) + liquidity_gross(16) + liquidity_net(16) + fee_growth_outside_a(16) + fee_growth_outside_b(16)
+          const readU128Le = (off) => {
+            let v = 0n;
+            for (let i = 15; i >= 0; i--) v = (v << 8n) + BigInt(bytes[off + i]);
+            return v;
+          };
+          return { outA: readU128Le(64), outB: readU128Le(80) };
+        };
+
+        const tl = decodeTickFees(lowerDf);
+        const tu = decodeTickFees(upperDf);
         if (tl && tu) {
-          const outLowerA = BigInt(tl.fee_growth_outside_a || '0');
-          const outLowerB = BigInt(tl.fee_growth_outside_b || '0');
-          const outUpperA = BigInt(tu.fee_growth_outside_a || '0');
-          const outUpperB = BigInt(tu.fee_growth_outside_b || '0');
+          const outLowerA = tl.outA;
+          const outLowerB = tl.outB;
+          const outUpperA = tu.outA;
+          const outUpperB = tu.outB;
           const curTick = Number(pool.currentTick);
 
           const belowA = curTick < position.lowerTick ? subUnderflowU128(feeGrowthGlobalA, outLowerA) : outLowerA;

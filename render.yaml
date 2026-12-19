@@ -53,12 +53,34 @@ services:
         sync: false
       - key: DN_TURBOS_POOL_ID
         value: 0x0df4f02d0e210169cb6d5aabd03c3058328c06f2c4dbb0804faa041159c78443
+      - key: TARGET_BAND_WIDTH_PCT
+        value: "18"
+      - key: DRIFT_THRESHOLD_PCT
+        value: "10"
+      - key: REBALANCE_CONFIRM_MINUTES
+        value: "30"
+      - key: DN_TARGET_BAND_WIDTH_PCT
+        value: "22"
+      - key: DN_RANGE_DRIFT_THRESHOLD_PCT
+        value: "10"
+      - key: DN_REBALANCE_CONFIRM_MINUTES
+        value: "30"
       - key: DN_REHEDGE_DRIFT_PCT
-        value: "8"
+        value: "22"
+      - key: DN_REHEDGE_MIN_NAV_DELTA_PCT
+        value: "6"
       - key: DN_REHEDGE_MIN_SUI
-        value: "1.5"
+        value: "2.0"
+      - key: DN_REHEDGE_URGENT_DRIFT_PCT
+        value: "35"
+      - key: DN_REHEDGE_URGENT_HF
+        value: "1.58"
       - key: DN_REHEDGE_COOLDOWN_MINUTES
-        value: "15"
+        value: "60"
+      - key: DN_REHEDGE_URGENT_COOLDOWN_MINUTES
+        value: "20"
+      - key: DN_REBALANCE_COOLDOWN_MINUTES
+        value: "60"
       - key: DN_HARVEST_INTERVAL_HOURS
         value: "6"
       - key: OPERATOR_LOW_GAS_SUI
