@@ -131,6 +131,8 @@
       color: #fbbf24;
       border: 1px solid rgba(245, 158, 11, 0.3);
       text-decoration: none;
+      cursor: pointer;
+      font-family: inherit;
       transition: all 0.2s ease;
     }
 
@@ -138,6 +140,167 @@
       background: rgba(245, 158, 11, 0.18);
       border-color: rgba(245, 158, 11, 0.55);
       color: #fde68a;
+    }
+
+    /* Security & Audits Modal + Footer */
+    .security-modal-content {
+      max-width: 680px;
+      padding: 26px;
+    }
+
+    .security-section {
+      margin-bottom: 18px;
+    }
+
+    .security-section:last-child {
+      margin-bottom: 0;
+    }
+
+    .security-section-title {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.7px;
+      color: var(--cyan);
+      margin-bottom: 10px;
+    }
+
+    .audit-card {
+      background: rgba(255, 255, 255, 0.03);
+      border: 1px solid rgba(255, 255, 255, 0.09);
+      border-radius: 14px;
+      padding: 14px 16px;
+      margin-bottom: 10px;
+    }
+
+    .audit-card-verified {
+      border-color: rgba(16, 185, 129, 0.32);
+      background: rgba(16, 185, 129, 0.06);
+    }
+
+    .audit-card-pending {
+      border-style: dashed;
+      border-color: rgba(245, 158, 11, 0.35);
+      background: rgba(245, 158, 11, 0.05);
+    }
+
+    .audit-card-top {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 6px;
+    }
+
+    .audit-pill {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 9999px;
+      white-space: nowrap;
+    }
+
+    .audit-pill-green {
+      background: rgba(16, 185, 129, 0.16);
+      color: #34d399;
+      border: 1px solid rgba(16, 185, 129, 0.35);
+    }
+
+    .audit-pill-amber {
+      background: rgba(245, 158, 11, 0.16);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.35);
+    }
+
+    .contract-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+      gap: 8px;
+    }
+
+    .contract-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      padding: 9px 12px;
+      border-radius: 10px;
+      background: rgba(0, 0, 0, 0.3);
+      border: 1px solid rgba(255, 255, 255, 0.07);
+      font-size: 12px;
+    }
+
+    .contract-link {
+      color: var(--cyan);
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 11px;
+      text-decoration: none;
+      white-space: nowrap;
+    }
+
+    .contract-link:hover {
+      text-decoration: underline;
+      color: #a5f3fc;
+    }
+
+    .invariant-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+      gap: 8px;
+    }
+
+    .invariant-tile {
+      background: rgba(0, 0, 0, 0.25);
+      border: 1px solid rgba(255, 255, 255, 0.06);
+      border-radius: 10px;
+      padding: 10px 12px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.4;
+    }
+
+    .invariant-tile strong {
+      display: block;
+      color: #f8fafc;
+      font-size: 12px;
+      margin-bottom: 3px;
+    }
+
+    .site-footer {
+      margin-top: 12px;
+      padding: 18px 4px 8px;
+      border-top: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      font-size: 12px;
+      color: var(--text-muted);
+    }
+
+    .footer-links {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .footer-link {
+      color: var(--cyan);
+      text-decoration: none;
+      background: none;
+      border: none;
+      padding: 0;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .footer-link:hover {
+      color: #a5f3fc;
+      text-decoration: underline;
     }
 
     /* Wallet Button */
@@ -789,7 +952,7 @@
       <div class="header-actions">
         <div class="badge badge-network" id="networkBadge">● Sui Mainnet</div>
         <div class="badge badge-sim" id="execModeBadge">⏳ Loading Mode...</div>
-        <a class="badge badge-audit" id="securityStatusBadge" href="https://suivision.xyz/package/0x0e6405f42a9e91d3af5b3f8ddcb6ee66558afaba471233d3e61662fb17c40209" target="_blank" rel="noopener noreferrer" title="Internal AI-assisted adversarial review fixed 8 issues in Move v4 (0x0e6405...0209); 36/36 unit &amp; adversarial Move tests passing. Independent Tier-1 audit pending before scaling public TVL.">🛡️ Move v4 Pre-Audit Hardened · 36/36 Tests (External Audit Pending)</a>
+        <button type="button" class="badge badge-audit" id="securityStatusBadge" onclick="openSecurityModal()" title="View Security &amp; Audit Reports, live verified Mainnet Move packages (blusky_dn_vault v4 &amp; blusky_vault v7), and on-chain safety invariants.">🛡️ Security &amp; Audits · 108/108 Tests (External Audit Pending)</button>
         <!-- Wallet Connect / Status Button -->
         <button id="walletBtn" class="wallet-btn" onclick="openWalletModal()">
           <span>👛 Connect Sui Wallet</span>
@@ -1226,6 +1389,120 @@
           </div>
           <div class="event-list" id="eventList">
             <!-- Dynamically populated from backend -->
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Footer -->
+    <footer class="site-footer">
+      <div>BluSky-Sui · Non-Custodial Sui Move CLMM &amp; Delta-Neutral Vaults</div>
+      <div class="footer-links">
+        <button type="button" class="footer-link" onclick="openSecurityModal()">🛡️ Security &amp; Audits</button>
+        <a class="footer-link" href="https://github.com/healingenergymaster-ctrl/BluSky-Sui/blob/master/SECURITY_AUDIT_V4.md" target="_blank" rel="noopener noreferrer">📄 v4 Audit Report ↗</a>
+        <a class="footer-link" href="https://github.com/healingenergymaster-ctrl/BluSky-Sui" target="_blank" rel="noopener noreferrer">💻 GitHub Source ↗</a>
+      </div>
+    </footer>
+  </div>
+
+  <!-- Security & Audits Modal -->
+  <div class="modal-overlay" id="securityModal" onclick="closeSecurityModalOnBackdrop(event)">
+    <div class="modal-content security-modal-content" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <div>
+          <h3 style="font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px;">🛡️ Security &amp; Audits</h3>
+          <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">Transparent audit history, verified Sui Mainnet Move contracts, and on-chain safety invariants</div>
+        </div>
+        <button class="modal-close" onclick="closeSecurityModal()" aria-label="Close Security Modal">&times;</button>
+      </div>
+
+      <!-- Audit Reports -->
+      <div class="security-section">
+        <div class="security-section-title">Audit Reports</div>
+
+        <div class="audit-card audit-card-verified">
+          <div class="audit-card-top">
+            <div style="font-weight: 700; font-size: 14px; color: #f8fafc;">Internal Move Security Review (v4 / v7)</div>
+            <span class="audit-pill audit-pill-green">● 7/7 Fixed · 108/108 Tests</span>
+          </div>
+          <p style="font-size: 12px; color: var(--text-muted); line-height: 1.5; margin-bottom: 10px;">
+            Object-centric Sui Move &amp; PTB security review completed <strong>Dec 20, 2026</strong> covering <code>blusky_dn_vault</code> v4 (<code>dn_core</code>, <code>dn_cetus</code>, <code>dn_turbos</code>) and <code>blusky_vault</code> v7 (<code>vault.move</code>). All 7 findings (1 Critical, 3 High, 2 Medium, 1 Low) have been patched, unit-tested (<strong>51/51 DN</strong> + <strong>57/57 CLMM</strong> Move tests, 0 warnings), and upgraded live on Sui Mainnet.
+          </p>
+          <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <a class="btn btn-outline" style="padding: 6px 12px; font-size: 12px; text-decoration: none;" href="https://github.com/healingenergymaster-ctrl/BluSky-Sui/blob/master/SECURITY_AUDIT_V4.md" target="_blank" rel="noopener noreferrer">📄 Read Full v4 Audit Report (GitHub) ↗</a>
+            <a class="btn btn-outline" style="padding: 6px 12px; font-size: 12px; text-decoration: none;" href="https://github.com/healingenergymaster-ctrl/BluSky-Sui" target="_blank" rel="noopener noreferrer">💻 Inspect Move Source ↗</a>
+          </div>
+        </div>
+
+        <div class="audit-card audit-card-pending">
+          <div class="audit-card-top">
+            <div style="font-weight: 700; font-size: 14px; color: #fde68a;">Independent Third-Party Security Audit</div>
+            <span class="audit-pill audit-pill-amber">◌ Pending / Scheduled</span>
+          </div>
+          <p style="font-size: 12px; color: var(--text-muted); line-height: 1.5;">
+            An independent external audit is scheduled prior to lifting public TVL caps (currently capped at <strong>$2,500 per Delta-Neutral vault</strong>). Completed third-party audit reports and hashes will be linked directly here once published.
+          </p>
+        </div>
+      </div>
+
+      <!-- Verified Live Mainnet Contracts -->
+      <div class="security-section">
+        <div class="security-section-title">Verified Sui Mainnet Contracts</div>
+        <div class="contract-grid" id="securityContractGrid">
+          <div class="contract-row">
+            <span style="color: #e2e8f0; font-weight: 600;">DN Vault v4 (Call Pkg)</span>
+            <a class="contract-link" id="secDnCallPkg" href="https://suivision.xyz/package/0x7e52b0553bc7a8fba3d33f03f1f5d6254b25719f71afc81c89ab5e322f15c2af" target="_blank" rel="noopener noreferrer">0x7e52b0...c2af ↗</a>
+          </div>
+          <div class="contract-row">
+            <span style="color: #e2e8f0; font-weight: 600;">CLMM Vault v7 (Call Pkg)</span>
+            <a class="contract-link" id="secClmmCallPkg" href="https://suivision.xyz/package/0x1b5a912a94e43257b4e31427f5500e2746a900c1903eba2bee849dbd565bc7ad" target="_blank" rel="noopener noreferrer">0x1b5a91...c7ad ↗</a>
+          </div>
+          <div class="contract-row">
+            <span style="color: var(--text-muted);">DN Cetus 0.05% Vault</span>
+            <a class="contract-link" id="secDnCetusVault" href="https://suivision.xyz/object/0x81034d8241192e0e9747ad4dfa660560b2536877502c16df183c42679b9baf51" target="_blank" rel="noopener noreferrer">0x81034d...af51 ↗</a>
+          </div>
+          <div class="contract-row">
+            <span style="color: var(--text-muted);">DN Turbos 0.05% Vault</span>
+            <a class="contract-link" id="secDnTurbosVault" href="https://suivision.xyz/object/0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf" target="_blank" rel="noopener noreferrer">0x9ecc1b...5bcf ↗</a>
+          </div>
+          <div class="contract-row">
+            <span style="color: var(--text-muted);">Cetus 0.05% Vault</span>
+            <a class="contract-link" id="secCetusVault" href="https://suivision.xyz/object/0xa6ef82cd00e4cbea40bcdbbe2d557590d73dc0c332478ac43ba6e13ea80441ae" target="_blank" rel="noopener noreferrer">0xa6ef82...41ae ↗</a>
+          </div>
+          <div class="contract-row">
+            <span style="color: var(--text-muted);">Turbos 0.05% Vault</span>
+            <a class="contract-link" id="secTurbosVault" href="https://suivision.xyz/object/0x08c282087feee1850d6b66c0ceb2e6ad0885a58413d1bd561df19fd851aaac27" target="_blank" rel="noopener noreferrer">0x08c282...ac27 ↗</a>
+          </div>
+        </div>
+      </div>
+
+      <!-- Core On-Chain Invariants -->
+      <div class="security-section">
+        <div class="security-section-title">On-Chain Security Invariants</div>
+        <div class="invariant-grid">
+          <div class="invariant-tile">
+            <strong>Non-Custodial Shares</strong>
+            Users own transferable Move share objects directly; no admin fund withdrawal path exists.
+          </div>
+          <div class="invariant-tile">
+            <strong>Pause-Bypass Exits</strong>
+            Both <code>withdraw_usdc</code> and zero-swap <code>withdraw_in_kind</code> remain active even if paused.
+          </div>
+          <div class="invariant-tile">
+            <strong>Oracle-Anchored Swaps</strong>
+            Every internal swap enforces NAVI/Pyth oracle freshness &amp; bounded <code>sqrt_price_limit</code>.
+          </div>
+          <div class="invariant-tile">
+            <strong>Value-Guarded Rebalance</strong>
+            <code>cetus005</code> enforces &ge; 98% pre/post rebalance value preservation on-chain.
+          </div>
+          <div class="invariant-tile">
+            <strong>Rate-Limited Operators</strong>
+            60s on-chain cooldown, &le; 0.50% NAV drop guard, and epoch-revocable <code>OperatorCap</code>.
+          </div>
+          <div class="invariant-tile">
+            <strong>HF &amp; TVL Safety Caps</strong>
+            $2,500 per-vault TVL cap, HF &ge; 1.50x floor, and permissionless deleverage if HF &lt; 1.25x.
           </div>
         </div>
       </div>
@@ -3158,6 +3435,36 @@
       } catch (err) {
         console.error('Simulation error:', err);
       }
+    }
+
+    function openSecurityModal() {
+      const modal = document.getElementById('securityModal');
+      if (modal) modal.style.display = 'flex';
+    }
+
+    function closeSecurityModal() {
+      const modal = document.getElementById('securityModal');
+      if (modal) modal.style.display = 'none';
+      if (window.location.hash === '#security') {
+        history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+    }
+
+    function closeSecurityModalOnBackdrop(e) {
+      if (e.target.id === 'securityModal') {
+        closeSecurityModal();
+      }
+    }
+
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape') {
+        closeSecurityModal();
+        closeWalletModal();
+      }
+    });
+
+    if (window.location.hash === '#security' || new URLSearchParams(window.location.search).get('security') === '1') {
+      openSecurityModal();
     }
 
     // Initial load & recurring status sync
