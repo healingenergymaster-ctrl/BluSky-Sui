@@ -231,6 +231,7 @@ export class CetusRebalancePtbBuilder {
     isFixA,
     minNewLiquidity = 1n,
     useTypedFinish = true,
+    useCheckedFinish = false,
     timestampMs = Date.now()
   }) {
     const lowerU32 = tickToU32(newLowerTick);
@@ -272,7 +273,25 @@ export class CetusRebalancePtbBuilder {
       arguments: [balB]
     });
 
-    if (useTypedFinish) {
+    if (useCheckedFinish) {
+      const safeMinLiq = BigInt(minNewLiquidity || 1n) > 0n ? BigInt(minNewLiquidity || 1n) : 1n;
+      tx.moveCall({
+        target: `${vaultPkg}::vault::finish_cetus_rebalance_checked`,
+        typeArguments: [coinTypeA, coinTypeB],
+        arguments: [
+          tx.object(vaultId),
+          tx.object(poolId),
+          receipt,
+          newPos,
+          remCoinA,
+          remCoinB,
+          tx.pure.u32(lowerU32),
+          tx.pure.u32(upperU32),
+          tx.pure.u128(safeMinLiq),
+          tx.pure.u64(BigInt(timestampMs))
+        ]
+      });
+    } else if (useTypedFinish) {
       const safeMinLiq = BigInt(minNewLiquidity || 1n) > 0n ? BigInt(minNewLiquidity || 1n) : 1n;
       tx.moveCall({
         target: `${vaultPkg}::vault::finish_cetus_rebalance`,
@@ -437,6 +456,7 @@ export class CetusRebalancePtbBuilder {
     rewarderGlobalVaultId = null,
     rewardRecipient = SUI_CONFIG.feeTreasuryAddress,
     minNewLiquidity = null,
+    useCheckedRebalance = Boolean(SUI_CONFIG.vault?.useCheckedCetusRebalance),
     gasBudget = 100000000
   }) {
     const targetPoolId = poolId || this.contracts.pools.sui_usdc_025 || this.contracts.pools.sui_usdc;
@@ -457,20 +477,39 @@ export class CetusRebalancePtbBuilder {
       isValidSuiObjectId(targetPoolId);
 
     if (shouldPopulateLiveMoves) {
-      // Step 1 & 2: Collect Cetus fees inside Vault module (no public borrow_position),
-      // deduct treasury performance fee, and auto-compound remainder into Vault balances
-      tx.moveCall({
-        target: `${vaultPackageId}::vault::compound_cetus_fees`,
-        typeArguments: [coinTypeA, coinTypeB],
-        arguments: [tx.object(vaultId), tx.object(globalConfigId), tx.object(targetPoolId)]
-      });
+      let optOldPos;
+      let idleCoinA;
+      let idleCoinB;
+      let receipt;
 
-      // Step 3: Start Hot-Potato Rebalance (extracts Position NFT + compounded Vault CoinA/CoinB + RebalanceReceipt)
-      const [optOldPos, idleCoinA, idleCoinB, receipt] = tx.moveCall({
-        target: `${vaultPackageId}::vault::start_rebalance`,
-        typeArguments: [coinTypeA, coinTypeB, positionType],
-        arguments: [tx.object(operatorCapId), tx.object(vaultId)]
-      });
+      if (useCheckedRebalance) {
+        // v7 Value-Guarded Rebalance: auto-compounds pending fees and snapshots pre-rebalance LP + idle value on-chain
+        [optOldPos, idleCoinA, idleCoinB, receipt] = tx.moveCall({
+          target: `${vaultPackageId}::vault::start_cetus_rebalance`,
+          typeArguments: [coinTypeA, coinTypeB],
+          arguments: [
+            tx.object(operatorCapId),
+            tx.object(vaultId),
+            tx.object(globalConfigId),
+            tx.object(targetPoolId)
+          ]
+        });
+      } else {
+        // Step 1 & 2: Collect Cetus fees inside Vault module (no public borrow_position),
+        // deduct treasury performance fee, and auto-compound remainder into Vault balances
+        tx.moveCall({
+          target: `${vaultPackageId}::vault::compound_cetus_fees`,
+          typeArguments: [coinTypeA, coinTypeB],
+          arguments: [tx.object(vaultId), tx.object(globalConfigId), tx.object(targetPoolId)]
+        });
+
+        // Step 3: Start Hot-Potato Rebalance (extracts Position NFT + compounded Vault CoinA/CoinB + RebalanceReceipt)
+        [optOldPos, idleCoinA, idleCoinB, receipt] = tx.moveCall({
+          target: `${vaultPackageId}::vault::start_rebalance`,
+          typeArguments: [coinTypeA, coinTypeB, positionType],
+          arguments: [tx.object(operatorCapId), tx.object(vaultId)]
+        });
+      }
       const [oldPos] = tx.moveCall({
         target: '0x1::option::destroy_some',
         typeArguments: [positionType],
@@ -603,6 +642,7 @@ export class CetusRebalancePtbBuilder {
         newUpperTick,
         fixAmount: redeployFixAmount,
         isFixA,
+        useCheckedFinish: useCheckedRebalance,
         minNewLiquidity: resolvedMinNewLiq > 0n ? resolvedMinNewLiq : 1n
       });
     }

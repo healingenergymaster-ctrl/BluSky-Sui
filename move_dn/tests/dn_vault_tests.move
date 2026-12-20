@@ -577,8 +577,12 @@ module blusky_dn_vault::dn_vault_tests {
         let mut env = do_rehedge(&mut scenario, ADMIN, env, &op_cap);
         assert!(navi_logic::user_loan_balance(&mut env.navi_storage, SUI_ASSET_ID, owner) == 400_000_000_000, 30);
 
+        // Advance clock past 60s operator cooldown and refresh oracle timestamps
+        clock::increment_for_testing(&mut env.clock, 60_000);
+        let t2 = clock::timestamp_ms(&env.clock);
+        navi_oracle::set_price_for_testing(&mut env.navi_oracle, USDC_ORACLE_ID, 1_000_000, 6, t2);
         // Direction B: SUI rebounds to $1.00, LP holds $250 USDC + 150 SUI (net SHORT -250 SUI)
-        navi_oracle::set_price_for_testing(&mut env.navi_oracle, SUI_ORACLE_ID, 1_000_000_000, 9, NOW_MS);
+        navi_oracle::set_price_for_testing(&mut env.navi_oracle, SUI_ORACLE_ID, 1_000_000_000, 9, t2);
         cetus_pool::set_sqrt_price_for_testing(&mut env.cetus_pool, SQRT_P_1_00, true);
         cetus_pool::set_position_amounts_for_testing(&mut env.cetus_pool, pid, 250_000_000, 150_000_000_000);
 
@@ -1054,6 +1058,256 @@ module blusky_dn_vault::dn_vault_tests {
             admin_cap,
             op_cap,
         );
+        ts::end(scenario);
+    }
+
+    // =========================================================================
+    // v4 Security Audit Regression Tests (F-02 through F-07)
+    // =========================================================================
+
+    // F-02a: emergency_deleverage rejects flash-loan spot-vs-oracle manipulation (abort 113)
+    #[test]
+    #[expected_failure(abort_code = 113, location = blusky_dn_vault::dn_core)]
+    fun test_f02_emergency_deleverage_blocks_spot_oracle_manipulation() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (mut env, share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let pid = {
+            let vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            let p = dn_cetus::position_id(&vault);
+            ts::return_shared(vault);
+            p
+        };
+
+        // SUI oracle at $1.60 (HF = 1.06 < 1.25), but attacker pushes Cetus spot to $1.00 (> 37% off oracle!)
+        navi_oracle::set_price_for_testing(&mut env.navi_oracle, SUI_ORACLE_ID, 1_600_000_000, 9, NOW_MS);
+        cetus_pool::set_sqrt_price_for_testing(&mut env.cetus_pool, SQRT_P_1_00, true);
+        cetus_pool::set_position_amounts_for_testing(&mut env.cetus_pool, pid, 240_000_000, 10_000_000_000);
+
+        let env = do_emergency(&mut scenario, ATTACKER, env, 5_000);
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(env, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    // F-02b: emergency_deleverage blocks partial 25% slice that leaves HF still < emergency threshold (anti-loop)
+    #[test]
+    #[expected_failure(abort_code = 114, location = blusky_dn_vault::dn_core)]
+    fun test_f02_emergency_deleverage_blocks_incomplete_partial_slice() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (mut env, share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let pid = {
+            let vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            let p = dn_cetus::position_id(&vault);
+            ts::return_shared(vault);
+            p
+        };
+
+        // Extreme spike to $1.60 with tiny LP remaining so 25% unwind improves HF slightly but stays < 1.25
+        navi_oracle::set_price_for_testing(&mut env.navi_oracle, SUI_ORACLE_ID, 1_600_000_000, 9, NOW_MS);
+        cetus_pool::set_sqrt_price_for_testing(&mut env.cetus_pool, SQRT_P_1_60, true);
+        cetus_pool::set_position_amounts_for_testing(&mut env.cetus_pool, pid, 40_000_000, 1_000_000_000);
+
+        let env = do_emergency(&mut scenario, ATTACKER, env, 2_500);
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(env, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    // F-03a: On-chain operator cooldown blocks single-PTB / rapid-fire rehedge_delta loop (abort 125)
+    #[test]
+    #[expected_failure(abort_code = 125, location = blusky_dn_vault::dn_core)]
+    fun test_f03_operator_cooldown_blocks_rapid_rehedge_loop() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (env, share_seed) = do_seed(&mut scenario, env, &op_cap, 600_000_000);
+
+        let env = do_rehedge(&mut scenario, ADMIN, env, &op_cap);
+        // Immediate second call at the same timestamp must abort with ECooldownActive (125)
+        let env = do_rehedge(&mut scenario, ADMIN, env, &op_cap);
+
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(env, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    // F-03b: Admin can configure operator cooldown and view getter reflects it
+    #[test]
+    fun test_f03_admin_configures_operator_cooldown() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (mut env, share_seed) = do_seed(&mut scenario, env, &op_cap, 600_000_000);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            assert!(dn_cetus::min_operator_cooldown_ms(&vault) == 60_000, 1001);
+            dn_cetus::set_operator_cooldown(&mut vault, &admin_cap, 5_000);
+            assert!(dn_cetus::min_operator_cooldown_ms(&vault) == 5_000, 1002);
+            ts::return_shared(vault);
+        };
+
+        let mut env = do_rehedge(&mut scenario, ADMIN, env, &op_cap);
+        clock::increment_for_testing(&mut env.clock, 5_000);
+        let t2 = clock::timestamp_ms(&env.clock);
+        navi_oracle::set_price_for_testing(&mut env.navi_oracle, USDC_ORACLE_ID, 1_000_000, 6, t2);
+        navi_oracle::set_price_for_testing(&mut env.navi_oracle, SUI_ORACLE_ID, 1_000_000_000, 9, t2);
+        let env = do_rehedge(&mut scenario, ADMIN, env, &op_cap);
+
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(env, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    // F-04a: Pause-safe withdraw_in_kind works even while vault is PAUSED AND Cetus spot is depegged!
+    #[test]
+    fun test_f04_withdraw_in_kind_works_when_paused_and_depegged() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (env, share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+        let (mut env, share_alice) = do_deposit(&mut scenario, ALICE, env, 300_000_000, 299_000_000);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let pid = {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            dn_cetus::set_paused(&mut vault, &admin_cap, true);
+            let p = dn_cetus::position_id(&vault);
+            ts::return_shared(vault);
+            p
+        };
+
+        // Simulate severe +40% SUI spike + broken/depegged Cetus spot price ($1.00 spot vs $1.40 oracle)
+        navi_oracle::set_price_for_testing(&mut env.navi_oracle, SUI_ORACLE_ID, 1_400_000_000, 9, NOW_MS);
+        cetus_pool::set_sqrt_price_for_testing(&mut env.cetus_pool, SQRT_P_1_00, true);
+        cetus_pool::set_position_amounts_for_testing(&mut env.cetus_pool, pid, 430_000_000, 30_000_000_000);
+
+        // Alice supplies 100 SUI repay_base to cover her 85 SUI debt shortfall (receives 15 SUI change + pro-rata USDC!)
+        let TestEnv {
+            cetus_cfg, mut cetus_pool, mut navi_storage, navi_oracle,
+            mut navi_usdc_pool, mut navi_sui_pool, mut navi_inc_v2, mut navi_inc_v3, clock
+        } = env;
+        ts::next_tx(&mut scenario, ALICE);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            let mut sys = ts::take_shared<SuiSystemState>(&scenario);
+            let repay_sui = coin::mint_for_testing<SUI_TOK>(100_000_000_000, ts::ctx(&mut scenario));
+            let (out_usdc, out_sui) = dn_cetus::withdraw_in_kind(
+                &mut vault, &cetus_cfg, &mut cetus_pool,
+                &mut navi_storage, &navi_oracle, &mut navi_usdc_pool, &mut navi_sui_pool,
+                &mut navi_inc_v2, &mut navi_inc_v3, &mut sys, &clock,
+                share_alice, repay_sui, ts::ctx(&mut scenario),
+            );
+            // Alice gets 50% of (430 USDC LP + 400 USDC NAVI coll) = ~$415 USDC + 15 SUI refund!
+            assert!(coin::value(&out_usdc) >= 414_000_000 && coin::value(&out_usdc) <= 416_000_000, 1010);
+            assert!(coin::value(&out_sui) >= 14_900_000_000 && coin::value(&out_sui) <= 15_100_000_000, 1011);
+            coin::burn_for_testing(out_usdc);
+            coin::burn_for_testing(out_sui);
+            ts::return_shared(sys);
+            ts::return_shared(vault);
+        };
+
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(
+            TestEnv { cetus_cfg, cetus_pool, navi_storage, navi_oracle, navi_usdc_pool, navi_sui_pool, navi_inc_v2, navi_inc_v3, clock },
+            admin_cap,
+            op_cap,
+        );
+        ts::end(scenario);
+    }
+
+    // F-04b: emergency_deleverage succeeds even during brief insolvency (gross < debt) via saturating snapshot
+    #[test]
+    fun test_f04_emergency_deleverage_works_under_brief_insolvency() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (mut env, share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let (pid, owner) = {
+            let vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            let p = dn_cetus::position_id(&vault);
+            let o = dn_cetus::navi_account_owner(&vault);
+            ts::return_shared(vault);
+            (p, o)
+        };
+
+        // Extreme scenario: debt = 100 SUI @ $1.60 = $160, collateral = $200, but LP reduced so gross < debt?
+        // Actually simulate SUI = $3.50 (100 SUI debt = $350 > $200 coll + $140 LP = $340 -> insolvent by $10!)
+        // sqrt_price for SUI=$3.50 on Pool<USDC(6), SUI(9)>: sqrt(1000 / 3.5) * 2^64 = 311_806_935_895_828_283_392
+        let sqrt_p_3_50: u128 = 311_806_935_895_828_283_392;
+        navi_oracle::set_price_for_testing(&mut env.navi_oracle, SUI_ORACLE_ID, 3_500_000_000, 9, NOW_MS);
+        cetus_pool::set_sqrt_price_for_testing(&mut env.cetus_pool, sqrt_p_3_50, true);
+        cetus_pool::set_position_amounts_for_testing(&mut env.cetus_pool, pid, 140_000_000, 0);
+
+        let (env, hf_before) = get_hf(env, owner);
+        // Full 100% emergency deleverage rescues HF without aborting EVaultInsolvent!
+        let env = do_emergency(&mut scenario, BOB, env, 10_000);
+        let (env, hf_after) = get_hf(env, owner);
+        assert!(hf_after > hf_before, 1020);
+
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(env, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    // F-05: Permissionless harvest_and_supply_fees rejects dust (< 100 raw units) to block 0%-fee dodging
+    #[test]
+    #[expected_failure(abort_code = 126, location = blusky_dn_vault::dn_core)]
+    fun test_f05_permissionless_harvest_blocks_dust_fee_dodging() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (mut env, share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+
+        cetus_pool::add_fees_for_testing(
+            &mut env.cetus_pool,
+            balance::create_for_testing<USDC>(5),
+            balance::zero<SUI_TOK>(),
+        );
+
+        let TestEnv {
+            cetus_cfg, mut cetus_pool, mut navi_storage, navi_oracle,
+            mut navi_usdc_pool, mut navi_sui_pool, mut navi_inc_v2, mut navi_inc_v3, clock
+        } = env;
+        ts::next_tx(&mut scenario, ATTACKER);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            dn_cetus::harvest_and_supply_fees(
+                &mut vault, &cetus_cfg, &mut cetus_pool,
+                &mut navi_storage, &navi_oracle, &mut navi_usdc_pool, &mut navi_sui_pool,
+                &mut navi_inc_v2, &mut navi_inc_v3, &clock, ts::ctx(&mut scenario),
+            );
+            ts::return_shared(vault);
+        };
+
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(
+            TestEnv { cetus_cfg, cetus_pool, navi_storage, navi_oracle, navi_usdc_pool, navi_sui_pool, navi_inc_v2, navi_inc_v3, clock },
+            admin_cap,
+            op_cap,
+        );
+        ts::end(scenario);
+    }
+
+    // F-07a: dn_core::split_share rejects full split that would leave a 0-share zombie object (abort 106)
+    #[test]
+    #[expected_failure(abort_code = 106, location = blusky_dn_vault::dn_core)]
+    fun test_f07_split_share_blocks_zero_share_zombie() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (env, mut share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let full = dn_core::share_amount(&share_seed);
+        let split = dn_core::split_share(&mut share_seed, full, ts::ctx(&mut scenario));
+
+        transfer::public_transfer(split, ADMIN);
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(env, admin_cap, op_cap);
         ts::end(scenario);
     }
 }

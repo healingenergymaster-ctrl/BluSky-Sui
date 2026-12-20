@@ -2,8 +2,11 @@
 module cetusclmm::pool {
     use sui::balance::{Self, Balance};
     use sui::clock::Clock;
+    use sui::table::{Self, Table};
     use cetusclmm::config::GlobalConfig;
     use cetusclmm::position::{Self, Position};
+
+    const DEFAULT_SQRT_PRICE_X64: u128 = 18_446_744_073_709_551_616; // 1.0 in Q64.64
 
     public struct Pool<phantom CoinTypeA, phantom CoinTypeB> has key, store {
         id: UID,
@@ -11,12 +14,28 @@ module cetusclmm::pool {
         bal_b: Balance<CoinTypeB>,
         fee_a: Balance<CoinTypeA>,
         fee_b: Balance<CoinTypeB>,
+        current_sqrt_price: u128,
+        pos_a: Table<ID, u64>,
+        pos_b: Table<ID, u64>,
     }
 
     public struct AddLiquidityReceipt<phantom CoinTypeA, phantom CoinTypeB> {
         pool_id: ID,
         amount_a: u64,
         amount_b: u64,
+    }
+
+    public fun current_sqrt_price<CoinTypeA, CoinTypeB>(pool: &Pool<CoinTypeA, CoinTypeB>): u128 {
+        pool.current_sqrt_price
+    }
+
+    public fun get_position_amounts_v2<CoinTypeA, CoinTypeB>(
+        pool: &Pool<CoinTypeA, CoinTypeB>,
+        position_id: ID,
+    ): (u64, u64) {
+        let a = if (table::contains(&pool.pos_a, position_id)) { *table::borrow(&pool.pos_a, position_id) } else { 0 };
+        let b = if (table::contains(&pool.pos_b, position_id)) { *table::borrow(&pool.pos_b, position_id) } else { 0 };
+        (a, b)
     }
 
     public fun add_liquidity_fix_coin<CoinTypeA, CoinTypeB>(
@@ -30,6 +49,19 @@ module cetusclmm::pool {
         // Test mock: 1:1 ratio and delta liquidity = amount * 2
         let _ = fix_amount_a;
         position::add_liq(position_nft, (amount as u128) * 2);
+        let pid = object::id(position_nft);
+        if (table::contains(&pool.pos_a, pid)) {
+            let pa = table::borrow_mut(&mut pool.pos_a, pid);
+            *pa = *pa + amount;
+        } else {
+            table::add(&mut pool.pos_a, pid, amount);
+        };
+        if (table::contains(&pool.pos_b, pid)) {
+            let pb = table::borrow_mut(&mut pool.pos_b, pid);
+            *pb = *pb + amount;
+        } else {
+            table::add(&mut pool.pos_b, pid, amount);
+        };
         AddLiquidityReceipt<CoinTypeA, CoinTypeB> {
             pool_id: object::id(pool),
             amount_a: amount,
@@ -100,7 +132,29 @@ module cetusclmm::pool {
             bal_b,
             fee_a: balance::zero<CoinTypeA>(),
             fee_b: balance::zero<CoinTypeB>(),
+            current_sqrt_price: DEFAULT_SQRT_PRICE_X64,
+            pos_a: table::new(ctx),
+            pos_b: table::new(ctx),
         }
+    }
+
+    #[test_only]
+    public fun set_position_amounts_for_testing<CoinTypeA, CoinTypeB>(
+        pool: &mut Pool<CoinTypeA, CoinTypeB>,
+        position_id: ID,
+        amt_a: u64,
+        amt_b: u64,
+    ) {
+        if (table::contains(&pool.pos_a, position_id)) {
+            *table::borrow_mut(&mut pool.pos_a, position_id) = amt_a;
+        } else {
+            table::add(&mut pool.pos_a, position_id, amt_a);
+        };
+        if (table::contains(&pool.pos_b, position_id)) {
+            *table::borrow_mut(&mut pool.pos_b, position_id) = amt_b;
+        } else {
+            table::add(&mut pool.pos_b, position_id, amt_b);
+        };
     }
 
     #[test_only]
@@ -115,11 +169,13 @@ module cetusclmm::pool {
 
     #[test_only]
     public fun destroy_for_testing<CoinTypeA, CoinTypeB>(pool: Pool<CoinTypeA, CoinTypeB>) {
-        let Pool { id, bal_a, bal_b, fee_a, fee_b } = pool;
+        let Pool { id, bal_a, bal_b, fee_a, fee_b, current_sqrt_price: _, pos_a, pos_b } = pool;
         balance::destroy_for_testing(bal_a);
         balance::destroy_for_testing(bal_b);
         balance::destroy_for_testing(fee_a);
         balance::destroy_for_testing(fee_b);
+        table::drop(pos_a);
+        table::drop(pos_b);
         object::delete(id);
     }
 }

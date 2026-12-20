@@ -57,11 +57,17 @@ module turbos_clmm::pool {
         a_to_b: bool,
         amount_specified: u128,
         amount_specified_is_input: bool,
-        _sqrt_price_limit: u128,
+        sqrt_price_limit: u128,
         _clock: &Clock,
         _versioned: &Versioned,
         ctx: &mut TxContext,
     ): (Coin<CoinTypeA>, Coin<CoinTypeB>, FlashSwapReceipt<CoinTypeA, CoinTypeB>) {
+        // Mirror Mainnet Turbos sqrt_price_limit directional guard
+        if (a_to_b) {
+            assert!(sqrt_price_limit < pool.sqrt_price, 26);
+        } else {
+            assert!(sqrt_price_limit > pool.sqrt_price, 26);
+        };
         let ratio_e18 = sqrt_price_to_ratio_e18(pool.sqrt_price);
         let fee_num = FEE_DENOM - (pool.fee_rate as u256);
         let amount = (amount_specified as u64);

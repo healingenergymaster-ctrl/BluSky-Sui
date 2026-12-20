@@ -48,7 +48,9 @@ export const SUI_CONFIG = {
     objectId: process.env.VAULT_OBJECT_ID || '0x349690a26474c0b6441ad9392e15015e286899c11f49105c25b7e8036e24bd66',
     adminCap: process.env.VAULT_ADMIN_CAP || '0x7266318ecabcb09f4fd97bb33e75576ee3cf125deb952427de959db0eda7b4e5',
     operatorCap: process.env.VAULT_OPERATOR_CAP || '0x1589848a2fd5a8054bc9d281a8628cf8d6afe43e29b6803b1bd4b9b117ae2cc3',
-    upgradeCap: process.env.VAULT_UPGRADE_CAP || '0x23a6d43eaffc2f1156f749d42e2b5610d8a3cd7de6bc1026706ec32240cff16f'
+    upgradeCap: process.env.VAULT_UPGRADE_CAP || '0x23a6d43eaffc2f1156f749d42e2b5610d8a3cd7de6bc1026706ec32240cff16f',
+    // Enable on-chain value-guarded `start_cetus_rebalance` + `finish_cetus_rebalance_checked` (v7+)
+    useCheckedCetusRebalance: process.env.VAULT_CHECKED_CETUS_REBALANCE === 'true'
   },
 
   // 100% On-Chain Delta-Neutral Vaults (blusky_dn_vault: Cetus + Turbos CLMM + NAVI Protocol)

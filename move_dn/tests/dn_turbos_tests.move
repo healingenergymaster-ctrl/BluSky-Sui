@@ -483,9 +483,13 @@ module blusky_dn_vault::dn_turbos_tests {
             };
         };
 
+        // Advance clock past 60s operator cooldown and refresh oracle timestamps
+        clock::increment_for_testing(&mut env.clock, 60_000);
+        let t2 = clock::timestamp_ms(&env.clock);
+        navi_oracle::set_price_for_testing(&mut env.navi_oracle, USDC_ORACLE_ID, 1_000_000, 6, t2);
         // Phase B: SUI rallies to $1.03 -> vault is net SHORT SUI -> rehedge reduces short via flash_swap
         turbos_pool::set_sqrt_price_for_testing(&mut env.turbos_pool, SQRT_P_1_03);
-        navi_oracle::set_price_for_testing(&mut env.navi_oracle, SUI_ORACLE_ID, 1_030_000_000, 9, NOW_MS);
+        navi_oracle::set_price_for_testing(&mut env.navi_oracle, SUI_ORACLE_ID, 1_030_000_000, 9, t2);
 
         {
             let TestEnv {
@@ -1006,6 +1010,161 @@ module blusky_dn_vault::dn_turbos_tests {
         transfer::public_transfer(admin_share, ADMIN);
         transfer::public_transfer(alice_share, ALICE);
         teardown_env(env, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    // =========================================================================
+    // v4 Security Audit Regression Tests for dn_turbos (F-02, F-03, F-04, F-05)
+    // =========================================================================
+
+    // F-02: Turbos emergency_deleverage rejects spot-vs-oracle manipulation (abort 113)
+    #[test]
+    #[expected_failure(abort_code = 113, location = blusky_dn_vault::dn_core)]
+    fun test_f02_turbos_emergency_deleverage_blocks_spot_divergence() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 100_000_000_000);
+        let (env, admin_share) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+        let TestEnv {
+            mut turbos_pool, mut turbos_positions, turbos_versioned, mut navi_storage, mut navi_oracle,
+            mut navi_usdc_pool, mut navi_sui_pool, mut navi_inc_v2, mut navi_inc_v3, clock
+        } = env;
+
+        // Oracle at $1.60 (HF < 1.25) while Turbos spot left manipulated at $1.00
+        navi_oracle::set_price_for_testing(&mut navi_oracle, SUI_ORACLE_ID, 1_600_000_000, 9, NOW_MS);
+
+        ts::next_tx(&mut scenario, ATTACKER);
+        let mut vault = ts::take_shared<DnTurbosVault<USDC, SUI_TOK, FEE500>>(&scenario);
+        dn_turbos::emergency_deleverage(
+            &mut vault, &mut turbos_pool, &mut turbos_positions, &turbos_versioned,
+            &mut navi_storage, &navi_oracle, &mut navi_usdc_pool, &mut navi_sui_pool,
+            &mut navi_inc_v2, &mut navi_inc_v3, &clock, 5_000, ts::ctx(&mut scenario),
+        );
+        ts::return_shared(vault);
+        transfer::public_transfer(admin_share, ADMIN);
+        teardown_env(TestEnv {
+            turbos_pool, turbos_positions, turbos_versioned, navi_storage, navi_oracle,
+            navi_usdc_pool, navi_sui_pool, navi_inc_v2, navi_inc_v3, clock
+        }, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    // F-03: Turbos operator cooldown blocks rapid back-to-back rehedge_delta (abort 125)
+    #[test]
+    #[expected_failure(abort_code = 125, location = blusky_dn_vault::dn_core)]
+    fun test_f03_turbos_operator_cooldown_blocks_rapid_rehedge() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 100_000_000_000);
+        let (env, admin_share) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+        let TestEnv {
+            mut turbos_pool, mut turbos_positions, turbos_versioned, mut navi_storage, navi_oracle,
+            mut navi_usdc_pool, mut navi_sui_pool, mut navi_inc_v2, mut navi_inc_v3, clock
+        } = env;
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<DnTurbosVault<USDC, SUI_TOK, FEE500>>(&scenario);
+        let mut sys = ts::take_shared<SuiSystemState>(&scenario);
+        dn_turbos::rehedge_delta(
+            &mut vault, &op_cap, &mut turbos_pool, &mut turbos_positions, &turbos_versioned,
+            &mut navi_storage, &navi_oracle, &mut navi_usdc_pool, &mut navi_sui_pool,
+            &mut navi_inc_v2, &mut navi_inc_v3, &mut sys, &clock, ts::ctx(&mut scenario),
+        );
+        // Immediate second call at same timestamp must abort ECooldownActive (125)
+        dn_turbos::rehedge_delta(
+            &mut vault, &op_cap, &mut turbos_pool, &mut turbos_positions, &turbos_versioned,
+            &mut navi_storage, &navi_oracle, &mut navi_usdc_pool, &mut navi_sui_pool,
+            &mut navi_inc_v2, &mut navi_inc_v3, &mut sys, &clock, ts::ctx(&mut scenario),
+        );
+        ts::return_shared(vault);
+        ts::return_shared(sys);
+        transfer::public_transfer(admin_share, ADMIN);
+        teardown_env(TestEnv {
+            turbos_pool, turbos_positions, turbos_versioned, navi_storage, navi_oracle,
+            navi_usdc_pool, navi_sui_pool, navi_inc_v2, navi_inc_v3, clock
+        }, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    // F-04: Turbos pause-safe withdraw_in_kind succeeds while paused and spot-depegged
+    #[test]
+    fun test_f04_turbos_withdraw_in_kind_while_paused_and_depegged() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 100_000_000_000);
+        let (env, admin_share) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+        let (env, alice_share) = do_deposit(&mut scenario, env, ALICE, 300_000_000, 1);
+        let TestEnv {
+            mut turbos_pool, mut turbos_positions, turbos_versioned, mut navi_storage, mut navi_oracle,
+            mut navi_usdc_pool, mut navi_sui_pool, mut navi_inc_v2, mut navi_inc_v3, clock
+        } = env;
+
+        ts::next_tx(&mut scenario, ADMIN);
+        {
+            let mut vault = ts::take_shared<DnTurbosVault<USDC, SUI_TOK, FEE500>>(&scenario);
+            dn_turbos::set_paused(&mut vault, &admin_cap, true);
+            ts::return_shared(vault);
+        };
+
+        // Depeg spot ($1.08) vs oracle ($1.40) so withdraw_usdc would abort on ESpotOracleDivergence
+        turbos_pool::set_sqrt_price_for_testing(&mut turbos_pool, SQRT_P_1_08);
+        navi_oracle::set_price_for_testing(&mut navi_oracle, SUI_ORACLE_ID, 1_400_000_000, 9, NOW_MS);
+
+        ts::next_tx(&mut scenario, ALICE);
+        {
+            let mut vault = ts::take_shared<DnTurbosVault<USDC, SUI_TOK, FEE500>>(&scenario);
+            let mut sys = ts::take_shared<SuiSystemState>(&scenario);
+            let repay_sui = coin::mint_for_testing<SUI_TOK>(150_000_000_000, ts::ctx(&mut scenario));
+            let (out_usdc, out_sui) = dn_turbos::withdraw_in_kind(
+                &mut vault, &mut turbos_pool, &mut turbos_positions, &turbos_versioned,
+                &mut navi_storage, &navi_oracle, &mut navi_usdc_pool, &mut navi_sui_pool,
+                &mut navi_inc_v2, &mut navi_inc_v3, &mut sys, &clock,
+                alice_share, repay_sui, ts::ctx(&mut scenario),
+            );
+            assert!(coin::value(&out_usdc) > 350_000_000, 2010);
+            assert!(coin::value(&out_sui) > 0, 2011);
+            coin::burn_for_testing(out_usdc);
+            coin::burn_for_testing(out_sui);
+            ts::return_shared(vault);
+            ts::return_shared(sys);
+        };
+
+        transfer::public_transfer(admin_share, ADMIN);
+        teardown_env(TestEnv {
+            turbos_pool, turbos_positions, turbos_versioned, navi_storage, navi_oracle,
+            navi_usdc_pool, navi_sui_pool, navi_inc_v2, navi_inc_v3, clock
+        }, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    // F-05: Turbos permissionless harvest_and_supply_fees rejects dust (< 100 raw units)
+    #[test]
+    #[expected_failure(abort_code = 126, location = blusky_dn_vault::dn_core)]
+    fun test_f05_turbos_permissionless_harvest_blocks_dust() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 100_000_000_000);
+        let (env, admin_share) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+        let TestEnv {
+            mut turbos_pool, mut turbos_positions, turbos_versioned, mut navi_storage, navi_oracle,
+            mut navi_usdc_pool, mut navi_sui_pool, mut navi_inc_v2, mut navi_inc_v3, clock
+        } = env;
+
+        turbos_pool::add_fees_for_testing(
+            &mut turbos_pool,
+            balance::zero<SUI_TOK>(),
+            balance::create_for_testing<USDC>(5),
+        );
+
+        ts::next_tx(&mut scenario, ATTACKER);
+        let mut vault = ts::take_shared<DnTurbosVault<USDC, SUI_TOK, FEE500>>(&scenario);
+        dn_turbos::harvest_and_supply_fees(
+            &mut vault, &mut turbos_pool, &mut turbos_positions, &turbos_versioned,
+            &mut navi_storage, &navi_oracle, &mut navi_usdc_pool, &mut navi_sui_pool,
+            &mut navi_inc_v2, &mut navi_inc_v3, &clock, ts::ctx(&mut scenario),
+        );
+        ts::return_shared(vault);
+        transfer::public_transfer(admin_share, ADMIN);
+        teardown_env(TestEnv {
+            turbos_pool, turbos_positions, turbos_versioned, navi_storage, navi_oracle,
+            navi_usdc_pool, navi_sui_pool, navi_inc_v2, navi_inc_v3, clock
+        }, admin_cap, op_cap);
         ts::end(scenario);
     }
 }

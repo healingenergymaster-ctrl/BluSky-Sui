@@ -53,6 +53,7 @@ module blusky_dn_vault::dn_turbos {
     const EInvalidDeleverageBps: u64 = 305;
     const EZeroTargetQuote: u64 = 306;
     const EInsufficientQuoteForSwap: u64 = 307;
+    const EInsufficientBaseForRepay: u64 = 308;
 
     // --- Constants ---
     const MIN_SQRT_PRICE_X64: u128 = 4_295_048_017;
@@ -93,6 +94,17 @@ module blusky_dn_vault::dn_turbos {
         withdrawer: address,
         shares_burned: u64,
         usdc_returned_raw: u64,
+        debt_repaid_raw: u64,
+        coll_withdrawn_raw: u64,
+        health_factor_after_ray: u256,
+    }
+
+    public struct DnTurbosWithdrawInKindEvent has copy, drop {
+        vault_id: ID,
+        withdrawer: address,
+        shares_burned: u64,
+        quote_returned_raw: u64,
+        base_returned_raw: u64,
         debt_repaid_raw: u64,
         coll_withdrawn_raw: u64,
         health_factor_after_ray: u256,
@@ -469,7 +481,7 @@ module blusky_dn_vault::dn_turbos {
         );
 
         // 2. Harvest pending Turbos LP fees BEFORE measuring nav_before (prevents fee sniping)
-        harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
+        let (_, _) = harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
 
         let snap_before = snapshot_vault(
             vault,
@@ -687,7 +699,7 @@ module blusky_dn_vault::dn_turbos {
         );
 
         // 2. Harvest pending Turbos LP fees first so withdrawer gets pro-rata yield
-        harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
+        let (_, _) = harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
 
         let snap_before = snapshot_vault(
             vault,
@@ -744,17 +756,30 @@ module blusky_dn_vault::dn_turbos {
         balance::join(&mut rem_b, dn_core::take_idle_base(&mut vault.core, idle_b_share));
 
         // 5. Repay NAVI debt FIRST, then withdraw NAVI collateral (flash-swap covers any SUI delta shortfall!)
+        let withdraw_swap_limit_bps = dn_core::max_oracle_spot_diff_bps(&vault.core) + 100;
         let cur_b = balance::value(&rem_b);
         if (cur_b < debt_to_repay) {
             // SUI rallied -> LP holds fewer SUI than borrowed. Flash-swap exact shortfall_b upfront!
             let shortfall_b = debt_to_repay - cur_b;
+            let sqrt_limit_b2a = dn_core::compute_oracle_sqrt_price_limit(
+                &vault.core,
+                q_price,
+                q_dec,
+                b_price,
+                b_dec,
+                true,
+                false,
+                withdraw_swap_limit_bps,
+                MIN_SQRT_PRICE_X64,
+                MAX_SQRT_PRICE_X64,
+            );
             let (bought_b_coin, out_q_zero, flash_receipt) = turbos_pool::flash_swap<BaseCoin, QuoteCoin, FeeType>(
                 turbos_pool,
                 tx_context::sender(ctx),
                 false, // b_to_a: QuoteCoin (CoinB) -> BaseCoin (CoinA)
                 (shortfall_b as u128),
                 false, // exact output = shortfall_b BaseCoin
-                MAX_SQRT_PRICE_X64,
+                sqrt_limit_b2a,
                 clock,
                 turbos_versioned,
                 ctx,
@@ -842,10 +867,23 @@ module blusky_dn_vault::dn_turbos {
             // Swap any surplus SUI -> USDC so user exits purely in QuoteCoin
             let surplus_b = balance::value(&rem_b);
             if (surplus_b > 0) {
+                let sqrt_limit_a2b = dn_core::compute_oracle_sqrt_price_limit(
+                    &vault.core,
+                    q_price,
+                    q_dec,
+                    b_price,
+                    b_dec,
+                    true,
+                    true,
+                    withdraw_swap_limit_bps,
+                    MIN_SQRT_PRICE_X64,
+                    MAX_SQRT_PRICE_X64,
+                );
                 let bought_q = swap_exact_base_to_quote(
                     turbos_pool,
                     turbos_versioned,
                     rem_b,
+                    sqrt_limit_a2b,
                     clock,
                     ctx,
                 );
@@ -872,6 +910,137 @@ module blusky_dn_vault::dn_turbos {
             health_factor_after_ray: hf_after,
         });
         coin::from_balance(rem_q, ctx)
+    }
+
+    /// Pause-safe, zero-swap pro-rata in-kind redemption for Turbos DN Vault.
+    /// Intentionally NOT blocked by `paused` and skips `assert_spot_oracle_within_bounds` because no swap
+    /// or price-based share conversion occurs. Callers can pass `repay_base` to cover any SUI debt shortfall
+    /// during severe SUI spikes or Turbos spot-oracle depegs; unused `repay_base` is refunded.
+    public fun withdraw_in_kind<QuoteCoin, BaseCoin, FeeType>(
+        vault: &mut DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+        turbos_pool: &mut TurbosPool<BaseCoin, QuoteCoin, FeeType>,
+        turbos_positions: &mut TurbosPositions,
+        turbos_versioned: &TurbosVersioned,
+        navi_storage: &mut NaviStorage,
+        navi_price_oracle: &NaviPriceOracle,
+        navi_quote_pool: &mut NaviPool<QuoteCoin>,
+        navi_base_pool: &mut NaviPool<BaseCoin>,
+        navi_inc_v2: &mut NaviIncentiveV2,
+        navi_inc_v3: &mut NaviIncentiveV3,
+        system_state: &mut SuiSystemState,
+        clock: &Clock,
+        share: DnVaultShare<QuoteCoin, BaseCoin>,
+        repay_base: Coin<BaseCoin>,
+        ctx: &mut TxContext,
+    ): (Coin<QuoteCoin>, Coin<BaseCoin>) {
+        dn_core::assert_version(&vault.core);
+        assert_pinned_turbos(vault, turbos_pool, turbos_positions, turbos_versioned);
+        dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
+        assert!(option::is_some(&vault.position), EPositionNotInitialized);
+
+        let (_, _) = harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
+
+        let snap_before = snapshot_vault_saturating(
+            vault,
+            turbos_pool,
+            turbos_positions,
+            clock,
+            navi_storage,
+            navi_price_oracle,
+            navi_quote_pool,
+            navi_base_pool,
+        );
+        let hf_before = dn_core::snap_health_factor_ray(&snap_before);
+        let navi_coll_raw = dn_core::snap_navi_coll_quote_raw(&snap_before);
+        let navi_debt_raw = dn_core::snap_navi_debt_base_raw(&snap_before);
+        let idle_q_total = dn_core::idle_quote_value(&vault.core);
+        let idle_b_total = dn_core::idle_base_value(&vault.core);
+
+        let (s, total_before) = dn_core::burn_share(&mut vault.core, share);
+        let s256 = (s as u256);
+        let tot256 = (total_before as u256);
+
+        let (_, _, lp_liq) = turbos_pm::get_position_info(
+            turbos_positions,
+            object::id_address(option::borrow(&vault.position)),
+        );
+        let liq_to_remove = (((lp_liq as u256) * s256) / tot256) as u128;
+        let debt_to_repay = dn_core::to_u64_checked(dn_core::mul_div_up((navi_debt_raw as u256), s256, tot256));
+        let coll_to_withdraw = dn_core::to_u64_checked(dn_core::mul_div_down((navi_coll_raw as u256), s256, tot256));
+        let idle_q_share = dn_core::to_u64_checked(dn_core::mul_div_down((idle_q_total as u256), s256, tot256));
+        let idle_b_share = dn_core::to_u64_checked(dn_core::mul_div_down((idle_b_total as u256), s256, tot256));
+
+        let deadline = clock::timestamp_ms(clock) + DEADLINE_BUFFER_MS;
+        let (mut rem_b, mut rem_q) = if (liq_to_remove > 0) {
+            let pos = option::borrow_mut(&mut vault.position);
+            let (out_b_coin, out_q_coin) = turbos_pm::decrease_liquidity_with_return_<BaseCoin, QuoteCoin, FeeType>(
+                turbos_pool,
+                turbos_positions,
+                pos,
+                liq_to_remove,
+                0,
+                0,
+                deadline,
+                clock,
+                turbos_versioned,
+                ctx,
+            );
+            (coin::into_balance(out_b_coin), coin::into_balance(out_q_coin))
+        } else {
+            (balance::zero<BaseCoin>(), balance::zero<QuoteCoin>())
+        };
+        balance::join(&mut rem_q, dn_core::take_idle_quote(&mut vault.core, idle_q_share));
+        balance::join(&mut rem_b, dn_core::take_idle_base(&mut vault.core, idle_b_share));
+        balance::join(&mut rem_b, coin::into_balance(repay_base));
+
+        assert!(balance::value(&rem_b) >= debt_to_repay, EInsufficientBaseForRepay);
+        if (debt_to_repay > 0) {
+            let repay_bal = balance::split(&mut rem_b, debt_to_repay);
+            let refund_b = dn_core::navi_repay_base(
+                &vault.core,
+                clock,
+                navi_price_oracle,
+                navi_storage,
+                navi_base_pool,
+                navi_inc_v2,
+                navi_inc_v3,
+                repay_bal,
+                ctx,
+            );
+            balance::join(&mut rem_b, refund_b);
+        };
+
+        let coll_bal = dn_core::navi_withdraw_quote(
+            &vault.core,
+            clock,
+            navi_price_oracle,
+            navi_storage,
+            navi_quote_pool,
+            navi_inc_v2,
+            navi_inc_v3,
+            system_state,
+            coll_to_withdraw,
+            ctx,
+        );
+        balance::join(&mut rem_q, coll_bal);
+
+        let hf_after = dn_core::navi_health_factor(&vault.core, clock, navi_storage, navi_price_oracle);
+        dn_core::assert_withdraw_hf_ok(&vault.core, hf_before, hf_after);
+
+        let quote_out_raw = balance::value(&rem_q);
+        let base_out_raw = balance::value(&rem_b);
+
+        event::emit(DnTurbosWithdrawInKindEvent {
+            vault_id: object::id(vault),
+            withdrawer: tx_context::sender(ctx),
+            shares_burned: s,
+            quote_returned_raw: quote_out_raw,
+            base_returned_raw: base_out_raw,
+            debt_repaid_raw: debt_to_repay,
+            coll_withdrawn_raw: coll_to_withdraw,
+            health_factor_after_ray: hf_after,
+        });
+        (coin::from_balance(rem_q, ctx), coin::from_balance(rem_b, ctx))
     }
 
     // =========================================================================
@@ -903,6 +1072,7 @@ module blusky_dn_vault::dn_turbos {
         assert_pinned_turbos(vault, turbos_pool, turbos_positions, turbos_versioned);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
+        dn_core::assert_and_touch_operator_cooldown(&mut vault.id, clock);
 
         let (q_price, q_dec, b_price, b_dec) = dn_core::read_verified_prices(&vault.core, clock, navi_price_oracle);
         dn_core::assert_spot_oracle_within_bounds(
@@ -915,8 +1085,33 @@ module blusky_dn_vault::dn_turbos {
             true,
             dn_core::max_oracle_spot_diff_bps(&vault.core),
         );
+        let op_limit_bps = dn_core::operator_swap_limit_bps(&vault.core);
+        let sqrt_limit_a2b = dn_core::compute_oracle_sqrt_price_limit(
+            &vault.core,
+            q_price,
+            q_dec,
+            b_price,
+            b_dec,
+            true,
+            true,
+            op_limit_bps,
+            MIN_SQRT_PRICE_X64,
+            MAX_SQRT_PRICE_X64,
+        );
+        let sqrt_limit_b2a = dn_core::compute_oracle_sqrt_price_limit(
+            &vault.core,
+            q_price,
+            q_dec,
+            b_price,
+            b_dec,
+            true,
+            false,
+            op_limit_bps,
+            MIN_SQRT_PRICE_X64,
+            MAX_SQRT_PRICE_X64,
+        );
 
-        harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
+        let (_, _) = harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
         let snap_before = snapshot_vault(
             vault,
             turbos_pool,
@@ -944,7 +1139,7 @@ module blusky_dn_vault::dn_turbos {
             let sell_idle = if (idle_b_val >= excess_b) { excess_b } else { idle_b_val };
             if (sell_idle > 0) {
                 let to_sell = balance::split(&mut idle_b, sell_idle);
-                let bought_q = swap_exact_base_to_quote(turbos_pool, turbos_versioned, to_sell, clock, ctx);
+                let bought_q = swap_exact_base_to_quote(turbos_pool, turbos_versioned, to_sell, sqrt_limit_a2b, clock, ctx);
                 balance::join(&mut idle_q, bought_q);
             };
             sweep_leftover_quote(
@@ -967,7 +1162,7 @@ module blusky_dn_vault::dn_turbos {
                     true, // a_to_b: BaseCoin (CoinA) -> QuoteCoin (CoinB)
                     (need_borrow as u128),
                     true, // exact input = need_borrow
-                    MIN_SQRT_PRICE_X64,
+                    sqrt_limit_a2b,
                     clock,
                     turbos_versioned,
                     ctx,
@@ -1021,7 +1216,7 @@ module blusky_dn_vault::dn_turbos {
                 false, // QuoteCoin -> BaseCoin
                 (deficit_b as u128),
                 false, // exact output = deficit_b
-                MAX_SQRT_PRICE_X64,
+                sqrt_limit_b2a,
                 clock,
                 turbos_versioned,
                 ctx,
@@ -1165,6 +1360,7 @@ module blusky_dn_vault::dn_turbos {
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
         assert!(target_lp_quote > 0, EZeroTargetQuote);
+        dn_core::assert_and_touch_operator_cooldown(&mut vault.id, clock);
 
         let spacing = turbos_pool::get_pool_tick_spacing(turbos_pool);
         assert!(dn_core::tick_lt(new_lower_tick, new_upper_tick), EInvalidTicks);
@@ -1181,8 +1377,33 @@ module blusky_dn_vault::dn_turbos {
             true,
             dn_core::max_oracle_spot_diff_bps(&vault.core),
         );
+        let op_limit_bps = dn_core::operator_swap_limit_bps(&vault.core);
+        let sqrt_limit_a2b = dn_core::compute_oracle_sqrt_price_limit(
+            &vault.core,
+            q_price,
+            q_dec,
+            b_price,
+            b_dec,
+            true,
+            true,
+            op_limit_bps,
+            MIN_SQRT_PRICE_X64,
+            MAX_SQRT_PRICE_X64,
+        );
+        let sqrt_limit_b2a = dn_core::compute_oracle_sqrt_price_limit(
+            &vault.core,
+            q_price,
+            q_dec,
+            b_price,
+            b_dec,
+            true,
+            false,
+            op_limit_bps,
+            MIN_SQRT_PRICE_X64,
+            MAX_SQRT_PRICE_X64,
+        );
 
-        harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
+        let (_, _) = harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
         let snap_before = snapshot_vault(
             vault,
             turbos_pool,
@@ -1244,7 +1465,7 @@ module blusky_dn_vault::dn_turbos {
         if (cur_b > navi_debt_before) {
             let excess_b = cur_b - navi_debt_before;
             let to_sell = balance::split(&mut rem_b, excess_b);
-            let bought_q = swap_exact_base_to_quote(turbos_pool, turbos_versioned, to_sell, clock, ctx);
+            let bought_q = swap_exact_base_to_quote(turbos_pool, turbos_versioned, to_sell, sqrt_limit_a2b, clock, ctx);
             balance::join(&mut rem_q, bought_q);
         } else if (navi_debt_before > cur_b) {
             let deficit_b = navi_debt_before - cur_b;
@@ -1254,7 +1475,7 @@ module blusky_dn_vault::dn_turbos {
                 false, // QuoteCoin -> BaseCoin
                 (deficit_b as u128),
                 false, // exact output = deficit_b
-                MAX_SQRT_PRICE_X64,
+                sqrt_limit_b2a,
                 clock,
                 turbos_versioned,
                 ctx,
@@ -1343,22 +1564,7 @@ module blusky_dn_vault::dn_turbos {
                 balance::destroy_zero(refund_b);
             };
         };
-        if (balance::value(&rem_q) < pay_q) {
-            let need_q = pay_q - balance::value(&rem_q);
-            let withdrawn_q = dn_core::navi_withdraw_quote(
-                &vault.core,
-                clock,
-                navi_price_oracle,
-                navi_storage,
-                navi_quote_pool,
-                navi_inc_v2,
-                navi_inc_v3,
-                system_state,
-                need_q,
-                ctx,
-            );
-            balance::join(&mut rem_q, withdrawn_q);
-        };
+        // Borrow BaseCoin BEFORE withdrawing collateral so NAVI's borrow LTV check sees maximal collateral
         if (balance::value(&rem_b) < pay_b) {
             let need_b = pay_b - balance::value(&rem_b);
             let borrowed_b = dn_core::navi_borrow_base(
@@ -1374,6 +1580,22 @@ module blusky_dn_vault::dn_turbos {
                 ctx,
             );
             balance::join(&mut rem_b, borrowed_b);
+        };
+        if (balance::value(&rem_q) < pay_q) {
+            let need_q = pay_q - balance::value(&rem_q);
+            let withdrawn_q = dn_core::navi_withdraw_quote(
+                &vault.core,
+                clock,
+                navi_price_oracle,
+                navi_storage,
+                navi_quote_pool,
+                navi_inc_v2,
+                navi_inc_v3,
+                system_state,
+                need_q,
+                ctx,
+            );
+            balance::join(&mut rem_q, withdrawn_q);
         };
 
         // 5. Mint new Turbos position and sweep any leftovers cleanly
@@ -1487,8 +1709,34 @@ module blusky_dn_vault::dn_turbos {
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
         assert!(deleverage_bps >= MIN_DELEVERAGE_BPS && deleverage_bps <= MAX_DELEVERAGE_BPS, EInvalidDeleverageBps);
 
-        harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
-        let snap_before = snapshot_vault(
+        // Enforce spot-vs-oracle guard even in emergency_deleverage (defeats flash-loan sandwiching)
+        let (emg_q_price, emg_q_dec, emg_b_price, emg_b_dec) = dn_core::read_verified_prices(&vault.core, clock, navi_price_oracle);
+        let emg_max_diff = dn_core::emergency_max_spot_oracle_diff_bps(&vault.core);
+        dn_core::assert_spot_oracle_within_bounds(
+            &vault.core,
+            turbos_pool::get_pool_sqrt_price(turbos_pool),
+            emg_q_price,
+            emg_q_dec,
+            emg_b_price,
+            emg_b_dec,
+            true,
+            emg_max_diff,
+        );
+        let emg_sqrt_limit = dn_core::compute_oracle_sqrt_price_limit(
+            &vault.core,
+            emg_q_price,
+            emg_q_dec,
+            emg_b_price,
+            emg_b_dec,
+            true,
+            false,
+            emg_max_diff + 50,
+            MIN_SQRT_PRICE_X64,
+            MAX_SQRT_PRICE_X64,
+        );
+
+        let (_, _) = harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
+        let snap_before = snapshot_vault_saturating(
             vault,
             turbos_pool,
             turbos_positions,
@@ -1563,6 +1811,7 @@ module blusky_dn_vault::dn_turbos {
                 turbos_versioned,
                 rem_q,
                 max_quote_spend,
+                emg_sqrt_limit,
                 clock,
                 ctx,
             );
@@ -1602,8 +1851,8 @@ module blusky_dn_vault::dn_turbos {
             balance::destroy_zero(rem_b);
         };
 
-        // 4. Verify strict HF improvement AND bounded <= 3% emergency NAV drop
-        let snap_after = snapshot_vault(
+        // 4. Verify strict HF improvement, bounded <= 3% emergency NAV drop, and no partial-slice looping
+        let snap_after = snapshot_vault_saturating(
             vault,
             turbos_pool,
             turbos_positions,
@@ -1622,6 +1871,7 @@ module blusky_dn_vault::dn_turbos {
             nav_after,
             MAX_EMERGENCY_NAV_DROP_BPS,
         );
+        dn_core::assert_emergency_completion(&vault.core, deleverage_bps, MAX_DELEVERAGE_BPS, hf_after);
 
         event::emit(DnTurbosEmergencyDeleverageEvent {
             vault_id: object::id(vault),
@@ -1657,7 +1907,8 @@ module blusky_dn_vault::dn_turbos {
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
 
-        harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
+        let (gross_q, gross_b) = harvest_fees_internal(vault, turbos_pool, turbos_positions, turbos_versioned, clock, ctx);
+        dn_core::assert_permissionless_harvest_non_dust(gross_q, gross_b);
 
         let idle_q = dn_core::take_all_idle_quote(&mut vault.core);
         sweep_leftover_quote(
@@ -1831,6 +2082,44 @@ module blusky_dn_vault::dn_turbos {
         )
     }
 
+    public fun claim_navi_reward_to_treasury<QuoteCoin, BaseCoin, FeeType, RewardCoin>(
+        vault: &DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+        cap: &DnAdminCap,
+        clock: &Clock,
+        navi_inc_v3: &mut NaviIncentiveV3,
+        navi_storage: &mut NaviStorage,
+        reward_fund: &mut NaviRewardFund<RewardCoin>,
+        coin_types: vector<String>,
+        rule_ids: vector<address>,
+        ctx: &mut TxContext,
+    ): u64 {
+        dn_core::claim_navi_reward_to_treasury_internal(
+            &vault.core,
+            cap,
+            clock,
+            navi_inc_v3,
+            navi_storage,
+            reward_fund,
+            coin_types,
+            rule_ids,
+            ctx,
+        )
+    }
+
+    public fun set_operator_cooldown<QuoteCoin, BaseCoin, FeeType>(
+        vault: &mut DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+        cap: &DnAdminCap,
+        cooldown_ms: u64,
+    ) {
+        dn_core::set_operator_cooldown_internal(&mut vault.id, &vault.core, cap, cooldown_ms);
+    }
+
+    public fun min_operator_cooldown_ms<QuoteCoin, BaseCoin, FeeType>(
+        vault: &DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+    ): u64 {
+        dn_core::min_operator_cooldown_ms(&vault.id)
+    }
+
     public fun migrate_version<QuoteCoin, BaseCoin, FeeType>(
         vault: &mut DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
         cap: &DnAdminCap,
@@ -1928,6 +2217,29 @@ module blusky_dn_vault::dn_turbos {
         )
     }
 
+    fun snapshot_vault_saturating<QuoteCoin, BaseCoin, FeeType>(
+        vault: &DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+        turbos_pool: &TurbosPool<BaseCoin, QuoteCoin, FeeType>,
+        turbos_positions: &TurbosPositions,
+        clock: &Clock,
+        navi_storage: &mut NaviStorage,
+        navi_price_oracle: &NaviPriceOracle,
+        navi_quote_pool: &NaviPool<QuoteCoin>,
+        navi_base_pool: &NaviPool<BaseCoin>,
+    ): NavSnapshot {
+        let (lp_q, lp_b) = current_position_amounts(vault, turbos_pool, turbos_positions);
+        dn_core::compute_nav_snapshot_saturating(
+            &vault.core,
+            clock,
+            navi_storage,
+            navi_price_oracle,
+            navi_quote_pool,
+            navi_base_pool,
+            lp_q,
+            lp_b,
+        )
+    }
+
     fun harvest_fees_internal<QuoteCoin, BaseCoin, FeeType>(
         vault: &mut DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
         turbos_pool: &mut TurbosPool<BaseCoin, QuoteCoin, FeeType>,
@@ -1935,8 +2247,8 @@ module blusky_dn_vault::dn_turbos {
         turbos_versioned: &TurbosVersioned,
         clock: &Clock,
         ctx: &mut TxContext,
-    ) {
-        if (option::is_none(&vault.position)) return;
+    ): (u64, u64) {
+        if (option::is_none(&vault.position)) return (0, 0);
         let deadline = clock::timestamp_ms(clock) + DEADLINE_BUFFER_MS;
         let pos = option::borrow_mut(&mut vault.position);
         let (fee_b_coin, fee_q_coin) = turbos_pm::collect_with_return_<BaseCoin, QuoteCoin, FeeType>(
@@ -1967,6 +2279,7 @@ module blusky_dn_vault::dn_turbos {
                 perf_fee_base: perf_b,
             });
         };
+        (gross_q, gross_b)
     }
 
     fun sweep_leftover_quote<QuoteCoin, BaseCoin>(
@@ -2031,11 +2344,12 @@ module blusky_dn_vault::dn_turbos {
         };
     }
 
-    /// Swaps exact `in_base` of BaseCoin (CoinA) -> QuoteCoin (CoinB) on Turbos via `flash_swap`.
+    /// Swaps exact `in_base` of BaseCoin (CoinA) -> QuoteCoin (CoinB) on Turbos via `flash_swap` with oracle-anchored limit.
     fun swap_exact_base_to_quote<QuoteCoin, BaseCoin, FeeType>(
         turbos_pool: &mut TurbosPool<BaseCoin, QuoteCoin, FeeType>,
         turbos_versioned: &TurbosVersioned,
         mut in_base: Balance<BaseCoin>,
+        sqrt_price_limit: u128,
         clock: &Clock,
         ctx: &mut TxContext,
     ): Balance<QuoteCoin> {
@@ -2050,7 +2364,7 @@ module blusky_dn_vault::dn_turbos {
             true, // a_to_b: BaseCoin (CoinA) -> QuoteCoin (CoinB)
             (amt as u128),
             true, // exact input
-            MIN_SQRT_PRICE_X64,
+            sqrt_price_limit,
             clock,
             turbos_versioned,
             ctx,
@@ -2070,12 +2384,13 @@ module blusky_dn_vault::dn_turbos {
     }
 
     /// Emergency swap helper: swaps up to `min(in_quote, max_quote_spend)` QuoteCoin (CoinB) -> BaseCoin (CoinA),
-    /// returning `(bought_base, leftover_quote)`.
+    /// bounded by oracle-anchored `sqrt_price_limit`, returning `(bought_base, leftover_quote)`.
     fun swap_quote_for_base_bounded<QuoteCoin, BaseCoin, FeeType>(
         turbos_pool: &mut TurbosPool<BaseCoin, QuoteCoin, FeeType>,
         turbos_versioned: &TurbosVersioned,
         mut in_quote: Balance<QuoteCoin>,
         max_quote_spend: u64,
+        sqrt_price_limit: u128,
         clock: &Clock,
         ctx: &mut TxContext,
     ): (Balance<BaseCoin>, Balance<QuoteCoin>) {
@@ -2090,7 +2405,7 @@ module blusky_dn_vault::dn_turbos {
             false, // b_to_a: QuoteCoin (CoinB) -> BaseCoin (CoinA)
             (amt_q as u128),
             true,  // exact input = amt_q
-            MAX_SQRT_PRICE_X64,
+            sqrt_price_limit,
             clock,
             turbos_versioned,
             ctx,

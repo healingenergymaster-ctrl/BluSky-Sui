@@ -87,12 +87,17 @@ module blusky_vault::vault {
     const EMathOverflow: u64 = 19;
     const EOperatorRevoked: u64 = 20;
     const EImbalancedDeposit: u64 = 21;
+    const EAlreadyHarvested: u64 = 22;
+    const EDustHarvest: u64 = 23;
 
     // --- Constants ---
     const MAX_FEE_BPS: u64 = 2500; // Maximum allowed performance fee: 25.0%
     const DEFAULT_FEE_BPS: u64 = 1000; // 10.0% performance fee on trading profits
     const MINIMUM_LIQUIDITY: u64 = 1000; // Minimum liquidity burned permanently on first deposit
     const CURRENT_VERSION: u64 = 5;
+    const E18: u256 = 1_000_000_000_000_000_000;
+    const MAX_REBALANCE_LOSS_BPS: u64 = 200; // Max 2.0% value drop permitted across checked Cetus rebalance
+    const MIN_PERMISSIONLESS_HARVEST_RAW: u64 = 10; // Prevents 1..9 raw-unit 0%-fee dodging on permissionless harvest
     const U64_MAX: u64 = 18446744073709551615;
     const U64_MAX_U256: u256 = 18446744073709551615;
     const U128_MAX_U256: u256 = 340282366920938463463374607431768211455;
@@ -118,6 +123,22 @@ module blusky_vault::vault {
 
     /// Dynamic field key enabling strict typed rebalance custody (blocks generic finish_rebalance)
     public struct StrictCustodyKey has copy, drop, store {}
+
+    /// Dynamic field key enforcing single-use `harvest_rebalance_fees` per rebalance PTB
+    public struct RebalanceFeesHarvestedKey has copy, drop, store {}
+
+    /// Dynamic field key storing pre-rebalance Cetus value snapshot during checked rebalance
+    public struct RebalanceSnapshotKey has copy, drop, store {}
+
+    /// Dynamic field key enforcing checked value-guarded Cetus rebalance (blocks unchecked start/finish)
+    public struct ValueGuardKey has copy, drop, store {}
+
+    /// Pre-rebalance Cetus value snapshot stored on Vault UID during `start_cetus_rebalance`
+    public struct RebalanceSnapshot has copy, drop, store {
+        pool_id: ID,
+        pre_value_b: u256,
+        pre_sqrt_price: u128,
+    }
 
     /// Hot-potato receipt guaranteeing rebalance completion within the same atomic transaction
     /// Has NO abilities: no `copy`, no `drop`, no `store`, no `key`
@@ -247,7 +268,34 @@ module blusky_vault::vault {
         }
     }
 
-    /// Computes treasury performance fee (rounded up for non-zero fees when bps > 0 to prevent dust fee-dodging),
+    fun is_value_guard_enabled<CoinA, CoinB>(vault: &Vault<CoinA, CoinB>): bool {
+        if (df::exists(&vault.id, ValueGuardKey {})) {
+            *df::borrow<ValueGuardKey, bool>(&vault.id, ValueGuardKey {})
+        } else {
+            false
+        }
+    }
+
+    fun clear_rebalance_flags<CoinA, CoinB>(vault: &mut Vault<CoinA, CoinB>) {
+        if (df::exists(&vault.id, RebalanceFeesHarvestedKey {})) {
+            let _ = df::remove<RebalanceFeesHarvestedKey, bool>(&mut vault.id, RebalanceFeesHarvestedKey {});
+        };
+    }
+
+    /// Computes total `(amt_a, amt_b)` value denominated in `CoinB` units using Q64.64 `sqrt_price`.
+    /// Uses overflow-safe `u256` math: `price_b_per_a_e18 = ((sp^2 >> 64) * 1e18) >> 64`.
+    fun value_in_coin_b(amt_a: u256, amt_b: u256, sqrt_price: u128): u256 {
+        let sp = (sqrt_price as u256);
+        let ratio_e18 = (((sp * sp) >> 64) * E18) >> 64;
+        let a_in_b = if (amt_a == 0 || ratio_e18 == 0) {
+            0
+        } else {
+            mul_div_u256(amt_a, ratio_e18, E18)
+        };
+        a_in_b + amt_b
+    }
+
+    /// Computes treasury performance fee (rounded DOWN so permissionless callers cannot grief LPs at 100% on dust),
     /// transfers treasury share, joins remainder into vault balances, and emits events.
     fun compound_fee_balances<CoinA, CoinB>(
         vault: &mut Vault<CoinA, CoinB>,
@@ -287,14 +335,12 @@ module blusky_vault::vault {
         let perf_fee_a = if (gross_a == 0 || bps == 0) {
             0
         } else {
-            let f = to_u64_checked(mul_div_ceil_u256((gross_a as u256), (bps as u256), 10000));
-            if (f > gross_a) { gross_a } else { f }
+            to_u64_checked(mul_div_u256((gross_a as u256), (bps as u256), 10000))
         };
         let perf_fee_b = if (gross_b == 0 || bps == 0) {
             0
         } else {
-            let f = to_u64_checked(mul_div_ceil_u256((gross_b as u256), (bps as u256), 10000));
-            if (f > gross_b) { gross_b } else { f }
+            to_u64_checked(mul_div_u256((gross_b as u256), (bps as u256), 10000))
         };
 
         if (perf_fee_a > 0) {
@@ -719,6 +765,7 @@ module blusky_vault::vault {
 
     /// Operator harvests trading fees, deducts the performance fee for treasury,
     /// and auto-compounds the remaining fees directly into vault balances.
+    /// Blocked when strict custody is enabled (use `compound_cetus_fees` / `compound_turbos_fees`).
     public fun harvest_and_compound<CoinA, CoinB>(
         cap: &OperatorCap,
         vault: &mut Vault<CoinA, CoinB>,
@@ -728,6 +775,7 @@ module blusky_vault::vault {
     ) {
         assert_operator_cap(cap, vault);
         assert_version(vault);
+        assert!(!is_strict_custody(vault), EDeprecatedFunction);
         assert!(!vault.is_rebalancing, ERebalanceInProgress);
         assert!(vault.total_shares > 0, EInsufficientLiquidity);
 
@@ -742,6 +790,7 @@ module blusky_vault::vault {
 
     /// Deducts treasury performance fee from harvested CLMM fees during an active rebalance PTB
     /// and returns the net compounded fee coins to be redeployed directly into the new CLMM position.
+    /// Single-use per rebalance PTB to prevent duplicate fee taxation of principal.
     public fun harvest_rebalance_fees<CoinA, CoinB>(
         vault: &mut Vault<CoinA, CoinB>,
         receipt: &RebalanceReceipt<CoinA, CoinB>,
@@ -753,6 +802,8 @@ module blusky_vault::vault {
         assert!(receipt.vault_id == object::uid_to_inner(&vault.id), EInvalidReceipt);
         assert!(vault.is_rebalancing, ENotRebalancing);
         assert!(vault.total_shares > 0, EInsufficientLiquidity);
+        assert!(!df::exists(&vault.id, RebalanceFeesHarvestedKey {}), EAlreadyHarvested);
+        df::add(&mut vault.id, RebalanceFeesHarvestedKey {}, true);
 
         let mut fee_bal_a = coin::into_balance(fee_coin_a);
         let mut fee_bal_b = coin::into_balance(fee_coin_b);
@@ -763,14 +814,12 @@ module blusky_vault::vault {
         let perf_fee_a = if (gross_a == 0 || bps == 0) {
             0
         } else {
-            let f = to_u64_checked(mul_div_ceil_u256((gross_a as u256), (bps as u256), 10000));
-            if (f > gross_a) { gross_a } else { f }
+            to_u64_checked(mul_div_u256((gross_a as u256), (bps as u256), 10000))
         };
         let perf_fee_b = if (gross_b == 0 || bps == 0) {
             0
         } else {
-            let f = to_u64_checked(mul_div_ceil_u256((gross_b as u256), (bps as u256), 10000));
-            if (f > gross_b) { gross_b } else { f }
+            to_u64_checked(mul_div_u256((gross_b as u256), (bps as u256), 10000))
         };
 
         if (perf_fee_a > 0) {
@@ -820,7 +869,14 @@ module blusky_vault::vault {
         assert!(dof::exists(&vault.id, PositionKey {}), EInsufficientLiquidity);
         assert!(vault.total_shares > 0, EInsufficientLiquidity);
 
-        collect_and_compound_cetus_fees_internal(vault, config, pool, ctx)
+        let (gross_a, gross_b) = collect_and_compound_cetus_fees_internal(vault, config, pool, ctx);
+        if (gross_a > 0 || gross_b > 0) {
+            assert!(
+                gross_a >= MIN_PERMISSIONLESS_HARVEST_RAW || gross_b >= MIN_PERMISSIONLESS_HARVEST_RAW,
+                EDustHarvest
+            );
+        };
+        (gross_a, gross_b)
     }
 
     /// Safely collects Turbos trading fees directly inside the Vault module, deducts performance fee to treasury,
@@ -839,7 +895,14 @@ module blusky_vault::vault {
         assert!(dof::exists(&vault.id, PositionKey {}), EInsufficientLiquidity);
         assert!(vault.total_shares > 0, EInsufficientLiquidity);
 
-        collect_and_compound_turbos_fees_internal(vault, pool, positions, deadline, clock, versioned, ctx)
+        let (gross_a, gross_b) = collect_and_compound_turbos_fees_internal(vault, pool, positions, deadline, clock, versioned, ctx);
+        if (gross_a > 0 || gross_b > 0) {
+            assert!(
+                gross_a >= MIN_PERMISSIONLESS_HARVEST_RAW || gross_b >= MIN_PERMISSIONLESS_HARVEST_RAW,
+                EDustHarvest
+            );
+        };
+        (gross_a, gross_b)
     }
 
     /// Operator updates the active tick range bounds (signed two's-complement u32 comparison)
@@ -898,6 +961,7 @@ module blusky_vault::vault {
     ): (Option<Pos>, Coin<CoinA>, Coin<CoinB>, RebalanceReceipt<CoinA, CoinB>) {
         assert_operator_cap(cap, vault);
         assert_version(vault);
+        assert!(!is_value_guard_enabled(vault), EDeprecatedFunction);
         assert!(!vault.is_rebalancing, ERebalanceInProgress);
 
         vault.is_rebalancing = true;
@@ -940,9 +1004,12 @@ module blusky_vault::vault {
         let RebalanceReceipt { vault_id } = receipt;
         assert_version(vault);
         assert!(!is_strict_custody(vault), EDeprecatedFunction);
+        assert!(!is_value_guard_enabled(vault), EDeprecatedFunction);
+        assert!(!df::exists(&vault.id, RebalanceSnapshotKey {}), EInvalidReceipt);
         assert!(vault_id == object::uid_to_inner(&vault.id), EInvalidReceipt);
         assert!(vault.is_rebalancing, ENotRebalancing);
         assert!(tick_lt(new_lower_tick, new_upper_tick), EInvalidTicks);
+        clear_rebalance_flags(vault);
 
         if (df::exists(&vault.id, ExpectedPosTypeKey {})) {
             let expected_type = df::remove<ExpectedPosTypeKey, TypeName>(&mut vault.id, ExpectedPosTypeKey {});
@@ -1002,10 +1069,13 @@ module blusky_vault::vault {
     ) {
         let RebalanceReceipt { vault_id } = receipt;
         assert_version(vault);
+        assert!(!is_value_guard_enabled(vault), EDeprecatedFunction);
+        assert!(!df::exists(&vault.id, RebalanceSnapshotKey {}), EInvalidReceipt);
         assert!(vault_id == object::uid_to_inner(&vault.id), EInvalidReceipt);
         assert!(vault.is_rebalancing, ENotRebalancing);
         assert!(tick_lt(new_lower_tick, new_upper_tick), EInvalidTicks);
         assert!(!dof::exists(&vault.id, PositionKey {}), EPositionAlreadyExists);
+        clear_rebalance_flags(vault);
 
         if (df::exists(&vault.id, ExpectedPosTypeKey {})) {
             let expected_type = df::remove<ExpectedPosTypeKey, TypeName>(&mut vault.id, ExpectedPosTypeKey {});
@@ -1056,10 +1126,12 @@ module blusky_vault::vault {
     ) {
         let RebalanceReceipt { vault_id } = receipt;
         assert_version(vault);
+        assert!(!df::exists(&vault.id, RebalanceSnapshotKey {}), EInvalidReceipt);
         assert!(vault_id == object::uid_to_inner(&vault.id), EInvalidReceipt);
         assert!(vault.is_rebalancing, ENotRebalancing);
         assert!(tick_lt(new_lower_tick, new_upper_tick), EInvalidTicks);
         assert!(!dof::exists(&vault.id, PositionKey {}), EPositionAlreadyExists);
+        clear_rebalance_flags(vault);
 
         if (df::exists(&vault.id, ExpectedPosTypeKey {})) {
             let expected_type = df::remove<ExpectedPosTypeKey, TypeName>(&mut vault.id, ExpectedPosTypeKey {});
@@ -1071,6 +1143,146 @@ module blusky_vault::vault {
         let (_, _, new_liq) = turbos_pm::get_position_info(positions, nft_addr);
         assert!(new_liq > 0, EInsufficientLiquidity);
         assert!(new_liq >= min_new_liquidity, ESlippageExceeded);
+
+        vault.is_rebalancing = false;
+        vault.clmm_position_id = option::some(object::id(&new_pos));
+        dof::add(&mut vault.id, PositionKey {}, new_pos);
+
+        balance::join(&mut vault.balance_a, coin::into_balance(return_a));
+        balance::join(&mut vault.balance_b, coin::into_balance(return_b));
+
+        let old_lower = vault.current_lower_tick;
+        let old_upper = vault.current_upper_tick;
+        vault.current_lower_tick = new_lower_tick;
+        vault.current_upper_tick = new_upper_tick;
+
+        event::emit(RebalanceEvent {
+            vault_id,
+            operator: tx_context::sender(ctx),
+            old_lower_tick: old_lower,
+            old_upper_tick: old_upper,
+            new_lower_tick,
+            new_upper_tick,
+            timestamp_ms,
+        });
+    }
+
+    /// Value-guarded Cetus rebalance initiation:
+    /// Auto-compounds pending fees, snapshots pre-rebalance LP + idle value in `CoinB` terms
+    /// at current Cetus `sqrt_price`, and locks `RebalanceSnapshotKey` so the receipt can ONLY
+    /// be closed by `finish_cetus_rebalance_checked` with <= `MAX_REBALANCE_LOSS_BPS` (2.0%) value drop.
+    public fun start_cetus_rebalance<CoinA, CoinB>(
+        cap: &OperatorCap,
+        vault: &mut Vault<CoinA, CoinB>,
+        config: &CetusGlobalConfig,
+        pool: &mut CetusPool<CoinA, CoinB>,
+        ctx: &mut TxContext
+    ): (Option<CetusPosition>, Coin<CoinA>, Coin<CoinB>, RebalanceReceipt<CoinA, CoinB>) {
+        assert_operator_cap(cap, vault);
+        assert_version(vault);
+        assert!(!vault.is_rebalancing, ERebalanceInProgress);
+        let pool_id = object::id(pool);
+        assert_pinned_pool(vault, pool_id);
+
+        // Compound pending Cetus fees first before snapshotting pre-rebalance vault value
+        if (dof::exists(&vault.id, PositionKey {}) && vault.total_shares > 0) {
+            let (_, _) = collect_and_compound_cetus_fees_internal(vault, config, pool, ctx);
+        };
+
+        let pre_sqrt_price = cetus_pool::current_sqrt_price(pool);
+        let (pos_a, pos_b) = if (dof::exists(&vault.id, PositionKey {})) {
+            let pos = dof::borrow<PositionKey, CetusPosition>(&vault.id, PositionKey {});
+            assert!(cetus_position::pool_id(pos) == pool_id, EInvalidPool);
+            cetus_pool::get_position_amounts_v2(pool, object::id(pos))
+        } else {
+            (0, 0)
+        };
+        let idle_a = balance::value(&vault.balance_a);
+        let idle_b = balance::value(&vault.balance_b);
+        let pre_value_b = value_in_coin_b(
+            (pos_a as u256) + (idle_a as u256),
+            (pos_b as u256) + (idle_b as u256),
+            pre_sqrt_price,
+        );
+
+        vault.is_rebalancing = true;
+        df::add(
+            &mut vault.id,
+            RebalanceSnapshotKey {},
+            RebalanceSnapshot { pool_id, pre_value_b, pre_sqrt_price },
+        );
+
+        let pos_opt = if (dof::exists(&vault.id, PositionKey {})) {
+            let pos = dof::remove<PositionKey, CetusPosition>(&mut vault.id, PositionKey {});
+            vault.clmm_position_id = option::none();
+            df::add(&mut vault.id, ExpectedPosTypeKey {}, type_name::with_defining_ids<CetusPosition>());
+            option::some(pos)
+        } else {
+            option::none()
+        };
+
+        let coin_a = coin::take(&mut vault.balance_a, idle_a, ctx);
+        let coin_b = coin::take(&mut vault.balance_b, idle_b, ctx);
+        let receipt = RebalanceReceipt<CoinA, CoinB> {
+            vault_id: object::uid_to_inner(&vault.id),
+        };
+        (pos_opt, coin_a, coin_b, receipt)
+    }
+
+    /// Value-guarded Cetus rebalance completion:
+    /// Verifies that the returned `CetusPosition` + leftover `(return_a, return_b)` preserves at least
+    /// `(10_000 - MAX_REBALANCE_LOSS_BPS) / 10_000` (98.0%) of the pre-rebalance vault value,
+    /// defeating compromised-operator dust-position drain attacks.
+    public fun finish_cetus_rebalance_checked<CoinA, CoinB>(
+        vault: &mut Vault<CoinA, CoinB>,
+        pool: &CetusPool<CoinA, CoinB>,
+        receipt: RebalanceReceipt<CoinA, CoinB>,
+        new_pos: CetusPosition,
+        return_a: Coin<CoinA>,
+        return_b: Coin<CoinB>,
+        new_lower_tick: u32,
+        new_upper_tick: u32,
+        min_new_liquidity: u128,
+        timestamp_ms: u64,
+        ctx: &mut TxContext
+    ) {
+        let RebalanceReceipt { vault_id } = receipt;
+        assert_version(vault);
+        assert!(vault_id == object::uid_to_inner(&vault.id), EInvalidReceipt);
+        assert!(vault.is_rebalancing, ENotRebalancing);
+        assert!(tick_lt(new_lower_tick, new_upper_tick), EInvalidTicks);
+        assert!(!dof::exists(&vault.id, PositionKey {}), EPositionAlreadyExists);
+        assert!(df::exists(&vault.id, RebalanceSnapshotKey {}), EInvalidReceipt);
+        clear_rebalance_flags(vault);
+
+        let snap = df::remove<RebalanceSnapshotKey, RebalanceSnapshot>(&mut vault.id, RebalanceSnapshotKey {});
+        let pool_id = object::id(pool);
+        assert!(pool_id == snap.pool_id, EInvalidPool);
+        assert_pinned_pool(vault, pool_id);
+        assert!(cetus_position::pool_id(&new_pos) == pool_id, EInvalidPool);
+
+        if (df::exists(&vault.id, ExpectedPosTypeKey {})) {
+            let expected_type = df::remove<ExpectedPosTypeKey, TypeName>(&mut vault.id, ExpectedPosTypeKey {});
+            assert!(type_name::with_defining_ids<CetusPosition>() == expected_type, EInvalidReceipt);
+        };
+
+        let new_liq = cetus_position::liquidity(&new_pos);
+        assert!(new_liq > 0, EInsufficientLiquidity);
+        assert!(new_liq >= min_new_liquidity, ESlippageExceeded);
+
+        // Enforce on-chain value preservation at pre-rebalance pool price
+        let (post_pos_a, post_pos_b) = cetus_pool::get_position_amounts_v2(pool, object::id(&new_pos));
+        let post_value_b = value_in_coin_b(
+            (post_pos_a as u256) + (coin::value(&return_a) as u256),
+            (post_pos_b as u256) + (coin::value(&return_b) as u256),
+            snap.pre_sqrt_price,
+        );
+        let min_allowed_b = mul_div_u256(
+            snap.pre_value_b,
+            ((10000 - MAX_REBALANCE_LOSS_BPS) as u256),
+            10000,
+        );
+        assert!(post_value_b >= min_allowed_b, ESlippageExceeded);
 
         vault.is_rebalancing = false;
         vault.clmm_position_id = option::some(object::id(&new_pos));
@@ -1590,6 +1802,28 @@ module blusky_vault::vault {
         };
     }
 
+    /// Enables or disables on-chain value-guarded Cetus rebalance (`start_cetus_rebalance` +
+    /// `finish_cetus_rebalance_checked`), blocking unchecked `start_rebalance` / `finish_cetus_rebalance`.
+    public fun set_rebalance_value_guard<CoinA, CoinB>(
+        admin: &VaultAdminCap,
+        vault: &mut Vault<CoinA, CoinB>,
+        enabled: bool
+    ) {
+        assert!(admin.vault_id == object::uid_to_inner(&vault.id), EInvalidAdminCap);
+        assert_version(vault);
+        assert!(!vault.is_rebalancing, ERebalanceInProgress);
+        if (df::exists(&vault.id, ValueGuardKey {})) {
+            let v = df::borrow_mut<ValueGuardKey, bool>(&mut vault.id, ValueGuardKey {});
+            *v = enabled;
+        } else {
+            df::add(&mut vault.id, ValueGuardKey {}, enabled);
+        };
+    }
+
+    public fun rebalance_value_guard<CoinA, CoinB>(vault: &Vault<CoinA, CoinB>): bool {
+        is_value_guard_enabled(vault)
+    }
+
     public fun current_version(): u64 {
         CURRENT_VERSION
     }
@@ -1737,6 +1971,10 @@ module blusky_vault::vault {
     public fun err_operator_revoked(): u64 { EOperatorRevoked }
     #[test_only]
     public fun err_imbalanced_deposit(): u64 { EImbalancedDeposit }
+    #[test_only]
+    public fun err_already_harvested(): u64 { EAlreadyHarvested }
+    #[test_only]
+    public fun err_dust_harvest(): u64 { EDustHarvest }
     #[test_only]
     public fun set_version_for_testing<CoinA, CoinB>(vault: &mut Vault<CoinA, CoinB>, version: u64) {
         if (df::exists(&vault.id, VersionKey {})) {

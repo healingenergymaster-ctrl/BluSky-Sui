@@ -1994,4 +1994,241 @@ module blusky_vault::vault_tests {
         vault::create_vault<SUI_TEST, USDC_TEST>(1000, @0x0, ts::ctx(&mut scenario));
         ts::end(scenario);
     }
+
+    // =========================================================================
+    // v4 Security Audit Regression Tests (F-01 & F-05)
+    // =========================================================================
+
+    // F-01a: Checked Cetus rebalance succeeds when post-rebalance value >= 98% of pre-rebalance value
+    #[test]
+    fun test_f01_checked_cetus_rebalance_preserves_value_succeeds() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, admin_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let admin_cap = ts::take_from_sender_by_id<VaultAdminCap>(&scenario, admin_id);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let admin_share = vault::deposit(
+            &mut vault,
+            coin::mint_for_testing(5000, ts::ctx(&mut scenario)),
+            coin::mint_for_testing(5000, ts::ctx(&mut scenario)),
+            ts::ctx(&mut scenario),
+        );
+
+        let g_cfg = cetus_config::new_for_testing(ts::ctx(&mut scenario));
+        let mut pool = cetus_pool::new_for_testing<SUI_TEST, USDC_TEST>(
+            balance::create_for_testing(20000),
+            balance::create_for_testing(20000),
+            ts::ctx(&mut scenario),
+        );
+        let old_pos = cetus_position::new_for_testing(object::id(&pool), 20000, ts::ctx(&mut scenario));
+        cetus_pool::set_position_amounts_for_testing(&mut pool, object::id(&old_pos), 10000, 10000);
+        vault::pin_pool(&admin_cap, &mut vault, object::id(&pool));
+        vault::set_rebalance_value_guard(&admin_cap, &mut vault, true);
+        assert!(vault::rebalance_value_guard(&vault), 4101);
+        vault::deposit_position(&op_cap, &mut vault, old_pos);
+
+        // Pre-value at 1:1 = (10000 + 5000) + (10000 + 5000) = 30000
+        let (opt_old, c_a, c_b, receipt) = vault::start_cetus_rebalance(&op_cap, &mut vault, &g_cfg, &mut pool, ts::ctx(&mut scenario));
+        let extracted = option::destroy_some(opt_old);
+        cetus_position::destroy_for_testing(extracted);
+
+        // New position holds 9900 A + 9900 B (1% slippage) + 5000 A + 5000 B returned => 29800 >= 98% of 30000 (29400)
+        let new_pos = cetus_position::new_for_testing(object::id(&pool), 19800, ts::ctx(&mut scenario));
+        cetus_pool::set_position_amounts_for_testing(&mut pool, object::id(&new_pos), 9900, 9900);
+        vault::finish_cetus_rebalance_checked(&mut vault, &pool, receipt, new_pos, c_a, c_b, 100, 200, 19000, 1000, ts::ctx(&mut scenario));
+
+        let clock = clock::create_for_testing(ts::ctx(&mut scenario));
+        let (oa, ob) = vault::withdraw_cetus_active(&mut vault, &g_cfg, &mut pool, admin_share, 1, 1, &clock, ts::ctx(&mut scenario));
+        coin::burn_for_testing(oa); coin::burn_for_testing(ob);
+        clock::destroy_for_testing(clock);
+        cetus_config::destroy_for_testing(g_cfg);
+        cetus_pool::destroy_for_testing(pool);
+        ts::return_to_sender(&scenario, admin_cap);
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // F-01b: Checked Cetus rebalance blocks compromised operator dust-position drain (ESlippageExceeded)
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::ESlippageExceeded)]
+    fun test_f01_checked_cetus_rebalance_blocks_operator_dust_drain() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, admin_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let admin_cap = ts::take_from_sender_by_id<VaultAdminCap>(&scenario, admin_id);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let admin_share = vault::deposit(
+            &mut vault,
+            coin::mint_for_testing(5000, ts::ctx(&mut scenario)),
+            coin::mint_for_testing(5000, ts::ctx(&mut scenario)),
+            ts::ctx(&mut scenario),
+        );
+
+        let g_cfg = cetus_config::new_for_testing(ts::ctx(&mut scenario));
+        let mut pool = cetus_pool::new_for_testing<SUI_TEST, USDC_TEST>(
+            balance::create_for_testing(20000),
+            balance::create_for_testing(20000),
+            ts::ctx(&mut scenario),
+        );
+        let old_pos = cetus_position::new_for_testing(object::id(&pool), 20000, ts::ctx(&mut scenario));
+        cetus_pool::set_position_amounts_for_testing(&mut pool, object::id(&old_pos), 10000, 10000);
+        vault::pin_pool(&admin_cap, &mut vault, object::id(&pool));
+        vault::set_rebalance_value_guard(&admin_cap, &mut vault, true);
+        vault::deposit_position(&op_cap, &mut vault, old_pos);
+
+        let (opt_old, stolen_a, stolen_b, receipt) = vault::start_cetus_rebalance(&op_cap, &mut vault, &g_cfg, &mut pool, ts::ctx(&mut scenario));
+        let extracted = option::destroy_some(opt_old);
+        cetus_position::destroy_for_testing(extracted);
+
+        // Compromised operator returns 1-unit dust position + 0 coins -> MUST abort ESlippageExceeded!
+        let dust_pos = cetus_position::new_for_testing(object::id(&pool), 1, ts::ctx(&mut scenario));
+        cetus_pool::set_position_amounts_for_testing(&mut pool, object::id(&dust_pos), 1, 1);
+        vault::finish_cetus_rebalance_checked(
+            &mut vault,
+            &pool,
+            receipt,
+            dust_pos,
+            coin::zero<SUI_TEST>(ts::ctx(&mut scenario)),
+            coin::zero<USDC_TEST>(ts::ctx(&mut scenario)),
+            100,
+            200,
+            1,
+            1000,
+            ts::ctx(&mut scenario),
+        );
+
+        coin::burn_for_testing(stolen_a); coin::burn_for_testing(stolen_b);
+        let clock = clock::create_for_testing(ts::ctx(&mut scenario));
+        let (oa, ob) = vault::withdraw_cetus_active(&mut vault, &g_cfg, &mut pool, admin_share, 1, 1, &clock, ts::ctx(&mut scenario));
+        coin::burn_for_testing(oa); coin::burn_for_testing(ob);
+        clock::destroy_for_testing(clock);
+        cetus_config::destroy_for_testing(g_cfg);
+        cetus_pool::destroy_for_testing(pool);
+        ts::return_to_sender(&scenario, admin_cap);
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // F-01c: Enabling rebalance_value_guard blocks unchecked start_rebalance (EDeprecatedFunction)
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EDeprecatedFunction)]
+    fun test_f01_value_guard_blocks_unchecked_start_rebalance() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, admin_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let admin_cap = ts::take_from_sender_by_id<VaultAdminCap>(&scenario, admin_id);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        vault::set_rebalance_value_guard(&admin_cap, &mut vault, true);
+
+        let (opt_p, ca, cb, receipt) = vault::start_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(&op_cap, &mut vault, ts::ctx(&mut scenario));
+        vault::finish_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(&mut vault, receipt, opt_p, ca, cb, 10, 20, 1, ts::ctx(&mut scenario));
+
+        ts::return_to_sender(&scenario, admin_cap);
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // F-05a: Duplicate harvest_rebalance_fees call in same rebalance PTB aborts (EAlreadyHarvested)
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EAlreadyHarvested)]
+    fun test_f05_duplicate_harvest_rebalance_fees_aborts() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let s1 = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+
+        let (opt_p, ca, cb, receipt) = vault::start_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(&op_cap, &mut vault, ts::ctx(&mut scenario));
+        let (na1, nb1) = vault::harvest_rebalance_fees(&mut vault, &receipt, coin::mint_for_testing(100, ts::ctx(&mut scenario)), coin::mint_for_testing(100, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        // Second call in the same rebalance PTB must abort EAlreadyHarvested
+        let (na2, nb2) = vault::harvest_rebalance_fees(&mut vault, &receipt, na1, nb1, ts::ctx(&mut scenario));
+        coin::burn_for_testing(na2); coin::burn_for_testing(nb2);
+        vault::finish_rebalance<SUI_TEST, USDC_TEST, MockPositionNFT>(&mut vault, receipt, opt_p, ca, cb, 10, 20, 1, ts::ctx(&mut scenario));
+
+        let (wa, wb) = vault::withdraw(&mut vault, s1, ts::ctx(&mut scenario));
+        coin::burn_for_testing(wa); coin::burn_for_testing(wb);
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // F-05b: Permissionless compound_cetus_fees rejects dust (< 10 raw) and uses floor division (no LP griefing)
+    #[test]
+    #[expected_failure(abort_code = blusky_vault::vault::EDustHarvest)]
+    fun test_f05_permissionless_compound_cetus_blocks_dust() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let s1 = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        let g_cfg = cetus_config::new_for_testing(ts::ctx(&mut scenario));
+        let mut pool = cetus_pool::new_for_testing<SUI_TEST, USDC_TEST>(
+            balance::create_for_testing(10000),
+            balance::create_for_testing(10000),
+            ts::ctx(&mut scenario),
+        );
+        vault::deposit_position(&op_cap, &mut vault, cetus_position::new_for_testing(object::id(&pool), 20000, ts::ctx(&mut scenario)));
+        cetus_pool::add_fees_for_testing(&mut pool, balance::create_for_testing(5), balance::zero());
+
+        let (_, _) = vault::compound_cetus_fees(&mut vault, &g_cfg, &mut pool, ts::ctx(&mut scenario));
+
+        let clock = clock::create_for_testing(ts::ctx(&mut scenario));
+        let (oa, ob) = vault::withdraw_cetus_active(&mut vault, &g_cfg, &mut pool, s1, 1, 1, &clock, ts::ctx(&mut scenario));
+        coin::burn_for_testing(oa); coin::burn_for_testing(ob);
+        clock::destroy_for_testing(clock);
+        cetus_config::destroy_for_testing(g_cfg);
+        cetus_pool::destroy_for_testing(pool);
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
+
+    // F-05c: Floor rounding in compound_cetus_fees prevents LP over-taxation (15 gross -> 1 fee, 14 LP, not 2 fee)
+    #[test]
+    fun test_f05_compound_cetus_uses_floor_rounding_no_lp_griefing() {
+        let mut scenario = ts::begin(ADMIN);
+        let (_v_id, _a_id, op_id) = setup_vault(&mut scenario);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        let mut vault = ts::take_shared<Vault<SUI_TEST, USDC_TEST>>(&scenario);
+        let op_cap = ts::take_from_sender_by_id<OperatorCap>(&scenario, op_id);
+        let s1 = vault::deposit(&mut vault, coin::mint_for_testing(5000, ts::ctx(&mut scenario)), coin::mint_for_testing(5000, ts::ctx(&mut scenario)), ts::ctx(&mut scenario));
+        let g_cfg = cetus_config::new_for_testing(ts::ctx(&mut scenario));
+        let mut pool = cetus_pool::new_for_testing<SUI_TEST, USDC_TEST>(
+            balance::create_for_testing(10000),
+            balance::create_for_testing(10000),
+            ts::ctx(&mut scenario),
+        );
+        vault::deposit_position(&op_cap, &mut vault, cetus_position::new_for_testing(object::id(&pool), 20000, ts::ctx(&mut scenario)));
+        cetus_pool::add_fees_for_testing(&mut pool, balance::create_for_testing(15), balance::create_for_testing(15));
+
+        let (ga, gb) = vault::compound_cetus_fees(&mut vault, &g_cfg, &mut pool, ts::ctx(&mut scenario));
+        assert!(ga == 15 && gb == 15, 4501);
+        let (bal_a, bal_b) = vault::balances(&vault);
+        // 10% floor of 15 = 1 fee, 14 compounded to vault -> 5000 + 14 = 5014
+        assert!(bal_a == 5014 && bal_b == 5014, 4502);
+
+        let clock = clock::create_for_testing(ts::ctx(&mut scenario));
+        let (oa, ob) = vault::withdraw_cetus_active(&mut vault, &g_cfg, &mut pool, s1, 1, 1, &clock, ts::ctx(&mut scenario));
+        coin::burn_for_testing(oa); coin::burn_for_testing(ob);
+        clock::destroy_for_testing(clock);
+        cetus_config::destroy_for_testing(g_cfg);
+        cetus_pool::destroy_for_testing(pool);
+        ts::return_to_sender(&scenario, op_cap);
+        ts::return_shared(vault);
+        ts::end(scenario);
+    }
 }

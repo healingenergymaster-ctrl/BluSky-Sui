@@ -5,8 +5,9 @@
 module blusky_dn_vault::dn_core {
     use std::ascii::String;
     use sui::balance::{Self, Balance};
-    use sui::clock::Clock;
+    use sui::clock::{Self, Clock};
     use sui::coin::{Self, Coin};
+    use sui::dynamic_field as df;
     use sui::event;
     use sui_system::sui_system::SuiSystemState;
     use oracle::oracle::{Self as navi_oracle, PriceOracle as NaviPriceOracle};
@@ -44,6 +45,8 @@ module blusky_dn_vault::dn_core {
     const EInvalidTreasury: u64 = 122;
     const EMathOverflow: u64 = 123;
     const EInvalidDecimals: u64 = 124;
+    const ECooldownActive: u64 = 125;
+    const EDustHarvest: u64 = 126;
 
     // --- Protocol Constants ---
     const CURRENT_VERSION: u64 = 2;
@@ -68,6 +71,19 @@ module blusky_dn_vault::dn_core {
     const MAX_PERFORMANCE_FEE_BPS: u64 = 2_500; // 25.0%
     const MAX_OPERATOR_NAV_DROP_CAP_BPS: u64 = 200; // 2.0% hard admin ceiling
     const MAX_SPOT_ORACLE_DIFF_CAP_BPS: u64 = 500; // 5.0% hard admin ceiling
+    /// Default on-chain cooldown between operator `rehedge_delta` / `rebalance_range` calls (60s)
+    const DEFAULT_OPERATOR_COOLDOWN_MS: u64 = 60_000;
+    const MAX_OPERATOR_COOLDOWN_MS: u64 = 86_400_000; // 24h hard admin ceiling
+    /// Emergency spot-vs-oracle max divergence floor (2.50%)
+    const DEFAULT_EMERGENCY_MAX_SPOT_ORACLE_DIFF_BPS: u64 = 250;
+    /// Max oracle-anchored swap slippage ceiling for operator swaps (1.00%)
+    const MAX_OPERATOR_SWAP_LIMIT_BPS: u64 = 100;
+    /// Minimum gross harvest required for permissionless `harvest_and_supply_fees` (defeats dust fee-dodging)
+    const MIN_PERMISSIONLESS_HARVEST_RAW: u64 = 100;
+
+    // --- Upgrade-Safe Dynamic Field Keys (Stored on Vault UID) ---
+    public struct LastOperatorActionMsKey has copy, drop, store {}
+    public struct MinOperatorCooldownMsKey has copy, drop, store {}
 
     // --- Events ---
     public struct ProtocolFeeClaimedEvent has copy, drop {
@@ -242,7 +258,7 @@ module blusky_dn_vault::dn_core {
         ctx: &mut TxContext,
     ): DnVaultShare<QuoteCoin, BaseCoin> {
         assert!(amount > 0, EZeroShares);
-        assert!(share.shares >= amount, EInsufficientShares);
+        assert!(share.shares > amount, EInsufficientShares);
         share.shares = share.shares - amount;
         DnVaultShare<QuoteCoin, BaseCoin> {
             id: object::new(ctx),
@@ -353,6 +369,32 @@ module blusky_dn_vault::dn_core {
         (v as u64)
     }
 
+    /// Integer floor square root of a `u256` using bit-seeded Newton's method (<= 9 iterations).
+    public fun isqrt_u256(n: u256): u256 {
+        if (n == 0) return 0;
+        let mut bit: u8 = 0;
+        let mut tmp = n;
+        while (tmp > 0) {
+            tmp = tmp >> 1;
+            bit = bit + 1;
+        };
+        let mut x: u256 = 1u256 << ((bit + 1) / 2);
+        let mut y = (x + n / x) / 2;
+        while (y < x) {
+            x = y;
+            y = (x + n / x) / 2;
+        };
+        x
+    }
+
+    /// Converts a 9-decimal NAVI normalized amount back to raw token decimals, rounded UP.
+    /// Ensures debt raw amounts never under-estimate repayment obligations for <9-decimal assets.
+    fun unnormal_amount_up(norm_amount: u256, token_decimals: u8): u64 {
+        if (norm_amount == 0) return 0;
+        let scale = pow10_u256(9 - token_decimals);
+        to_u64_checked(mul_div_up(norm_amount, 1, scale))
+    }
+
     /// Two's-complement signed 32-bit tick ordering: returns true iff signed(a) < signed(b).
     public fun tick_lt(a: u32, b: u32): bool {
         (a ^ 0x80000000u32) < (b ^ 0x80000000u32)
@@ -452,6 +494,83 @@ module blusky_dn_vault::dn_core {
             oracle_ratio_e18 - pool_ratio_e18
         };
         assert!(diff * BPS_DENOM <= oracle_ratio_e18 * (max_diff_bps as u256), ESpotOracleDivergence);
+    }
+
+    /// Computes an oracle-anchored Q64.64 `sqrt_price_limit` for internal CLMM `flash_swap` calls,
+    /// replacing unbounded `MIN_SQRT_PRICE_X64` / `MAX_SQRT_PRICE_X64` limits.
+    /// - `a2b == true`: price (`raw_B / raw_A`) decreases -> lower bound `oracle * (1 - max_slippage_bps / 10_000)`.
+    /// - `a2b == false`: price (`raw_B / raw_A`) increases -> upper bound `oracle * (1 + max_slippage_bps / 10_000)`.
+    public(package) fun compute_oracle_sqrt_price_limit<QuoteCoin, BaseCoin>(
+        core: &DnCoreState<QuoteCoin, BaseCoin>,
+        q_price: u256,
+        q_dec: u8,
+        b_price: u256,
+        b_dec: u8,
+        is_base_coin_a: bool,
+        a2b: bool,
+        max_slippage_bps: u64,
+        min_sqrt_price: u128,
+        max_sqrt_price: u128,
+    ): u128 {
+        let oracle_ratio_e18 = if (!is_base_coin_a) {
+            let num = q_price * pow10_u256(b_dec + core.base_decimals) * E18;
+            let den = b_price * pow10_u256(q_dec + core.quote_decimals);
+            num / den
+        } else {
+            let num = b_price * pow10_u256(q_dec + core.quote_decimals) * E18;
+            let den = q_price * pow10_u256(b_dec + core.base_decimals);
+            num / den
+        };
+        assert!(oracle_ratio_e18 > 0, EOraclePriceStale);
+
+        let slip = if ((max_slippage_bps as u256) >= BPS_DENOM) {
+            BPS_DENOM - 1
+        } else {
+            (max_slippage_bps as u256)
+        };
+        let limit_ratio_e18 = if (a2b) {
+            mul_div_down(oracle_ratio_e18, BPS_DENOM - slip, BPS_DENOM)
+        } else {
+            mul_div_up(oracle_ratio_e18, BPS_DENOM + slip, BPS_DENOM)
+        };
+        if (limit_ratio_e18 == 0) {
+            return min_sqrt_price
+        };
+
+        // Convert ratio_e18 to Q128.128 without u256 overflow, then take integer sqrt -> Q64.64
+        let p_x128 = if (limit_ratio_e18 <= (1u256 << 124)) {
+            (limit_ratio_e18 << 128) / E18
+        } else {
+            (limit_ratio_e18 / E18) << 128
+        };
+        let sqrt_lim = isqrt_u256(p_x128);
+        if (sqrt_lim <= (min_sqrt_price as u256)) {
+            min_sqrt_price
+        } else if (sqrt_lim >= (max_sqrt_price as u256)) {
+            max_sqrt_price
+        } else {
+            (sqrt_lim as u128)
+        }
+    }
+
+    public(package) fun emergency_max_spot_oracle_diff_bps<QuoteCoin, BaseCoin>(
+        core: &DnCoreState<QuoteCoin, BaseCoin>,
+    ): u64 {
+        if (core.max_oracle_spot_diff_bps > DEFAULT_EMERGENCY_MAX_SPOT_ORACLE_DIFF_BPS) {
+            core.max_oracle_spot_diff_bps
+        } else {
+            DEFAULT_EMERGENCY_MAX_SPOT_ORACLE_DIFF_BPS
+        }
+    }
+
+    public(package) fun operator_swap_limit_bps<QuoteCoin, BaseCoin>(
+        core: &DnCoreState<QuoteCoin, BaseCoin>,
+    ): u64 {
+        if (core.max_oracle_spot_diff_bps < MAX_OPERATOR_SWAP_LIMIT_BPS) {
+            core.max_oracle_spot_diff_bps
+        } else {
+            MAX_OPERATOR_SWAP_LIMIT_BPS
+        }
     }
 
     // =========================================================================
@@ -608,6 +727,7 @@ module blusky_dn_vault::dn_core {
     ): NavSnapshot {
         let (q_price, q_dec, b_price, b_dec) = read_verified_prices(core, clock, price_oracle);
         let owner = navi_account::account_owner(&core.navi_account_cap);
+        let _ = base_pool;
 
         // Compound NAVI reserve indices up to current clock timestamp before reading balances
         navi_lending::update_state_of_user(clock, storage, owner);
@@ -617,7 +737,7 @@ module blusky_dn_vault::dn_core {
         let hf_ray = navi_logic::user_health_factor(clock, storage, price_oracle, owner);
 
         let navi_coll_quote_raw = navi_pool::unnormal_amount(quote_pool, to_u64_checked(coll_norm));
-        let navi_debt_base_raw = navi_pool::unnormal_amount(base_pool, to_u64_checked(debt_norm));
+        let navi_debt_base_raw = unnormal_amount_up(debt_norm, core.base_decimals);
 
         let navi_coll_usd9 = (coll_norm * q_price) / pow10_u256(q_dec);
         let navi_debt_usd9 = (debt_norm * b_price) / pow10_u256(b_dec);
@@ -630,6 +750,65 @@ module blusky_dn_vault::dn_core {
         let gross_assets_usd9 = navi_coll_usd9 + lp_quote_usd9 + lp_base_usd9 + idle_quote_usd9 + idle_base_usd9;
         assert!(gross_assets_usd9 >= navi_debt_usd9, EVaultInsolvent);
         let nav_usd9 = gross_assets_usd9 - navi_debt_usd9;
+
+        NavSnapshot {
+            nav_usd9,
+            gross_assets_usd9,
+            navi_coll_quote_raw,
+            navi_debt_base_raw,
+            navi_coll_usd9,
+            navi_debt_usd9,
+            lp_quote_usd9,
+            lp_base_usd9,
+            idle_quote_usd9,
+            idle_base_usd9,
+            health_factor_ray: hf_ray,
+            quote_price: q_price,
+            quote_price_dec: q_dec,
+            base_price: b_price,
+            base_price_dec: b_dec,
+        }
+    }
+
+    /// Saturating variant of `compute_nav_snapshot` used exclusively by `emergency_deleverage`
+    /// so brief insolvency during an extreme SUI spike never bricks the liquidation backstop.
+    public(package) fun compute_nav_snapshot_saturating<QuoteCoin, BaseCoin>(
+        core: &DnCoreState<QuoteCoin, BaseCoin>,
+        clock: &Clock,
+        storage: &mut NaviStorage,
+        price_oracle: &NaviPriceOracle,
+        quote_pool: &NaviPool<QuoteCoin>,
+        base_pool: &NaviPool<BaseCoin>,
+        lp_quote_raw: u64,
+        lp_base_raw: u64,
+    ): NavSnapshot {
+        let (q_price, q_dec, b_price, b_dec) = read_verified_prices(core, clock, price_oracle);
+        let owner = navi_account::account_owner(&core.navi_account_cap);
+        let _ = base_pool;
+
+        navi_lending::update_state_of_user(clock, storage, owner);
+
+        let coll_norm = navi_logic::user_collateral_balance(storage, core.quote_asset_id, owner);
+        let debt_norm = navi_logic::user_loan_balance(storage, core.base_asset_id, owner);
+        let hf_ray = navi_logic::user_health_factor(clock, storage, price_oracle, owner);
+
+        let navi_coll_quote_raw = navi_pool::unnormal_amount(quote_pool, to_u64_checked(coll_norm));
+        let navi_debt_base_raw = unnormal_amount_up(debt_norm, core.base_decimals);
+
+        let navi_coll_usd9 = (coll_norm * q_price) / pow10_u256(q_dec);
+        let navi_debt_usd9 = (debt_norm * b_price) / pow10_u256(b_dec);
+
+        let lp_quote_usd9 = raw_to_usd9(lp_quote_raw, core.quote_decimals, q_price, q_dec);
+        let lp_base_usd9 = raw_to_usd9(lp_base_raw, core.base_decimals, b_price, b_dec);
+        let idle_quote_usd9 = raw_to_usd9(balance::value(&core.idle_quote), core.quote_decimals, q_price, q_dec);
+        let idle_base_usd9 = raw_to_usd9(balance::value(&core.idle_base), core.base_decimals, b_price, b_dec);
+
+        let gross_assets_usd9 = navi_coll_usd9 + lp_quote_usd9 + lp_base_usd9 + idle_quote_usd9 + idle_base_usd9;
+        let nav_usd9 = if (gross_assets_usd9 > navi_debt_usd9) {
+            gross_assets_usd9 - navi_debt_usd9
+        } else {
+            0
+        };
 
         NavSnapshot {
             nav_usd9,
@@ -897,6 +1076,70 @@ module blusky_dn_vault::dn_core {
         assert!(nav_after_usd9 >= min_nav, EOperatorNavDropExceeded);
     }
 
+    /// Prevents repeated 25% partial-slice extraction inside a single PTB by requiring
+    /// partial emergency deleverages to restore HF back to `>= emergency_hf_threshold_ray`
+    /// (unless 100% of LP is unwound).
+    public(package) fun assert_emergency_completion<QuoteCoin, BaseCoin>(
+        core: &DnCoreState<QuoteCoin, BaseCoin>,
+        deleverage_bps: u64,
+        max_deleverage_bps: u64,
+        hf_after_ray: u256,
+    ) {
+        assert!(
+            deleverage_bps == max_deleverage_bps || hf_after_ray >= core.emergency_hf_threshold_ray,
+            EHealthFactorTooLow,
+        );
+    }
+
+    /// Enforces a minimum gross harvest threshold on standalone permissionless harvests
+    /// so callers cannot loop 1-wei harvests to dodge the protocol performance fee.
+    public(package) fun assert_permissionless_harvest_non_dust(gross_q: u64, gross_b: u64) {
+        assert!(
+            gross_q >= MIN_PERMISSIONLESS_HARVEST_RAW || gross_b >= MIN_PERMISSIONLESS_HARVEST_RAW,
+            EDustHarvest,
+        );
+    }
+
+    /// Returns the active on-chain cooldown (ms) between operator `rehedge_delta` / `rebalance_range` calls.
+    public(package) fun min_operator_cooldown_ms(vault_uid: &UID): u64 {
+        if (df::exists(vault_uid, MinOperatorCooldownMsKey {})) {
+            *df::borrow<MinOperatorCooldownMsKey, u64>(vault_uid, MinOperatorCooldownMsKey {})
+        } else {
+            DEFAULT_OPERATOR_COOLDOWN_MS
+        }
+    }
+
+    /// Enforces on-chain cooldown between operator `rehedge_delta` / `rebalance_range` calls
+    /// to prevent single-PTB compromised-operator sandwich-bleed loops.
+    public(package) fun assert_and_touch_operator_cooldown(vault_uid: &mut UID, clock: &Clock) {
+        let now = clock::timestamp_ms(clock);
+        let min_cd = min_operator_cooldown_ms(vault_uid);
+        if (df::exists(vault_uid, LastOperatorActionMsKey {})) {
+            let last = df::borrow_mut<LastOperatorActionMsKey, u64>(vault_uid, LastOperatorActionMsKey {});
+            assert!(now >= *last + min_cd, ECooldownActive);
+            *last = now;
+        } else {
+            df::add(vault_uid, LastOperatorActionMsKey {}, now);
+        };
+    }
+
+    public(package) fun set_operator_cooldown_internal<QuoteCoin, BaseCoin>(
+        vault_uid: &mut UID,
+        core: &DnCoreState<QuoteCoin, BaseCoin>,
+        cap: &DnAdminCap,
+        cooldown_ms: u64,
+    ) {
+        assert_admin(core, cap);
+        assert_version(core);
+        assert!(cooldown_ms <= MAX_OPERATOR_COOLDOWN_MS, EInvalidConfig);
+        if (df::exists(vault_uid, MinOperatorCooldownMsKey {})) {
+            let slot = df::borrow_mut<MinOperatorCooldownMsKey, u64>(vault_uid, MinOperatorCooldownMsKey {});
+            *slot = cooldown_ms;
+        } else {
+            df::add(vault_uid, MinOperatorCooldownMsKey {}, cooldown_ms);
+        };
+    }
+
     // =========================================================================
     // Admin, Governance, Fee Claim & Yield Donation Helpers
     // =========================================================================
@@ -1071,6 +1314,39 @@ module blusky_dn_vault::dn_core {
             &core.navi_account_cap,
         );
         coin::from_balance(bal, ctx)
+    }
+
+    /// Claims NAVI incentive_v3 rewards and routes any non-zero reward directly to `core.fee_treasury`,
+    /// ensuring consistent treasury recipient enforcement alongside DEX rewarder claims.
+    public(package) fun claim_navi_reward_to_treasury_internal<QuoteCoin, BaseCoin, RewardCoin>(
+        core: &DnCoreState<QuoteCoin, BaseCoin>,
+        cap: &DnAdminCap,
+        clock: &Clock,
+        inc_v3: &mut NaviIncentiveV3,
+        storage: &mut NaviStorage,
+        reward_fund: &mut NaviRewardFund<RewardCoin>,
+        coin_types: vector<String>,
+        rule_ids: vector<address>,
+        ctx: &mut TxContext,
+    ): u64 {
+        let reward_coin = claim_navi_reward_internal(
+            core,
+            cap,
+            clock,
+            inc_v3,
+            storage,
+            reward_fund,
+            coin_types,
+            rule_ids,
+            ctx,
+        );
+        let amt = coin::value(&reward_coin);
+        if (amt > 0) {
+            transfer::public_transfer(reward_coin, core.fee_treasury);
+        } else {
+            coin::destroy_zero(reward_coin);
+        };
+        amt
     }
 
     public(package) fun migrate_version_internal<QuoteCoin, BaseCoin>(

@@ -237,9 +237,16 @@ module cetusclmm::pool {
         a2b: bool,
         by_amount_in: bool,
         amount: u64,
-        _sqrt_price_limit: u128,
+        sqrt_price_limit: u128,
         _clock: &Clock,
     ): (Balance<CoinTypeA>, Balance<CoinTypeB>, FlashSwapReceipt<CoinTypeA, CoinTypeB>) {
+        // Mirror Mainnet Cetus sqrt_price_limit directional guard:
+        // a2b decreases sqrt_price (limit < current); !a2b increases sqrt_price (limit > current)
+        if (a2b) {
+            assert!(sqrt_price_limit < pool.current_sqrt_price, 26);
+        } else {
+            assert!(sqrt_price_limit > pool.current_sqrt_price, 26);
+        };
         let ratio_e18 = sqrt_price_to_ratio_e18(pool.current_sqrt_price);
         let fee_num = FEE_DENOM - (pool.fee_rate as u256);
         if (a2b) {
