@@ -1,49 +1,68 @@
-# BluSky-Sui: Automated Dual-DEX CLMM & Delta-Neutral Vaults on Sui
+# BluSky-Sui: Automated Dual-DEX CLMM & On-Chain Delta-Neutral Vaults on Sui
 
-**Live Mainnet Pilot:** [https://app.bluskysui.xyz](https://app.bluskysui.xyz)
+**Live Mainnet App:** [https://app.bluskysui.xyz](https://app.bluskysui.xyz) · **Security & Audits:** [https://app.bluskysui.xyz/#security](https://app.bluskysui.xyz/#security)
 
-BluSky-Sui is an automated concentrated liquidity and delta-neutral hedging protocol built natively for the **Sui Network**. Using **Programmable Transaction Blocks (PTBs)**, **Mysticeti sub-second finality**, and the **Move 2024 object model**, BluSky-Sui manages active `0.05%` SUI/USDC positions across **Cetus Protocol** and **Turbos Finance** while dynamically delta-hedging spot SUI exposure on **Bluefin Pro (`SUI-PERP`)**.
+BluSky-Sui is a non-custodial concentrated liquidity and **100% on-chain delta-neutral yield protocol** built natively for the **Sui Network**. Using **Programmable Transaction Blocks (PTBs)**, **Mysticeti sub-second finality**, and the **Move 2024 object model**, BluSky-Sui manages active `0.05%` SUI/USDC positions across **Cetus Protocol** and **Turbos Finance**, offering both **CLMM-Only Vaults** and **Self-Funded NAVI Protocol Borrow-Hedged Delta-Neutral Vaults** with zero off-chain perp counterparty risk.
 
-> **Security Status:** Move **v4** contracts (`0x0e6405...0209`) are deployed on Sui Mainnet with **36/36** passing Move unit & adversarial tests (`sui move test --build-env mainnet --path move`). Internal AI-assisted pre-audit hardening has been completed; an **independent Tier-1 Move security audit** and clean fresh-package migration are scheduled prior to scaling public external TVL.
+> **Security Status:** **`blusky_dn_vault` v4** (`0x7e52b0...c2af`) and **`blusky_vault` v7** (`0x1b5a91...c7ad`) are live on Sui Mainnet with **108/108** passing Move unit & adversarial tests (**51/51** in `move_dn`, **57/57** in `move`, 0 warnings). See [SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md) for the Dec 2026 internal security audit (all 7 findings remediated & verified on-chain). An **independent third-party security audit** is scheduled prior to lifting public TVL caps (currently capped at **$2,500 per Delta-Neutral vault**).
 
 ---
 
 ## 🎯 Core Architecture
 
-### 1. Automated Dual-DEX CLMM Vaults (Cetus `0.05%` + Turbos `0.05%`)
+### 1. 100% On-Chain NAVI Protocol Delta-Neutral Vaults (`dn_cetus005` + `dn_turbos005`)
+- **Self-Funded Borrow Hedge (Zero Swap on Deposit):** Users deposit pure Native Circle USDC (`deposit_usdc`). Each shared vault owns an internal **NAVI Protocol `AccountCap`**, atomically supplying ~67% of the deposit as USDC collateral on NAVI (earning supply APY), borrowing the exact matching SUI spot delta (~33% notional), and pairing it with the remaining ~33% USDC directly into a Cetus `0.05%` or Turbos `0.05%` CLMM position — requiring **zero external operator margin** and scaling natively with TVL.
+- **Pure USDC & Pause-Safe Exits:** Users hold transferable `DnVaultShare<QuoteCoin, BaseCoin>` objects and can redeem anytime via:
+  - `withdraw_usdc`: Atomically removes pro-rata CLMM liquidity, settles NAVI SUI debt via flash-swap if needed, withdraws pro-rata NAVI USDC collateral, and returns **100% Native USDC** in a single PTB.
+  - `withdraw_in_kind`: Pause-safe, zero-swap pro-rata exit that works even if the vault is paused, spot-depegged, or during sharp SUI spikes.
+- **On-Chain Risk & MEV Guards (`dn_core` + `dn_cetus` + `dn_turbos`):**
+  - **Oracle-Verified 4-Leg NAV:** Prices NAVI collateral, NAVI SUI debt, CLMM LP inventory, and idle balances against fresh NAVI/Pyth oracle feeds, with spot-vs-oracle divergence guards and oracle-anchored `sqrt_price_limit` caps on every internal `flash_swap`.
+  - **Health Factor & Liquidation Backstop:** Enforces `HF >= 1.50x` on deposits/rebalances, bounds operator NAV impact to `<= 0.50%` with a 60s on-chain operator cooldown, and exposes permissionless `emergency_deleverage` whenever `HF < 1.25x`.
+  - **Anti-Whipsaw Keeper:** Manages wide `±22%` bands with `10%` edge triggers + 30-minute confirmation waits, HF-aware routing, and anti-whipsaw rehedging (`>= 22%` LP drift, `>= 6%` Vault NAV delta, `>= 2.0 SUI`, 60m cooldown).
+
+### 2. Automated Dual-DEX CLMM-Only Vaults (`cetus005` + `turbos005`)
 - **Single-Signer Permissionless Zap-In & Exit:** Any wallet can deposit single-sided USDC (`deposit_cetus_active` / `deposit_turbos_active`) to mint transferable `VaultShare<CoinA, CoinB>` objects priced directly from on-chain CLMM liquidity deltas, and redeem via **Pro-Rata (`USDC + SUI`)** or **1-Click `100% USDC (Auto-Swap)`** Zap-Out.
-- **Atomic PTB Rebalancing:** Collects trading fees, routes a **10.0% performance fee** to the treasury (compounding 90%), exits exhausted liquidity, executes slippage-bounded ratio swaps, and opens + locks a new centered CLMM position inside one atomic PTB.
+- **Value-Guarded Atomic PTB Rebalancing:** Auto-compounds trading fees (**90%** to LP NAV, **10%** performance fee to treasury), exits out-of-range liquidity, executes slippage-bounded ratio swaps, and opens + locks a new centered `±18%` CLMM position inside one atomic PTB. `cetus005` enforces on-chain `set_rebalance_value_guard` (`start_cetus_rebalance` + `finish_cetus_rebalance_checked`, requiring `>= 98%` pre/post value preservation).
 
-### 2. Bluefin Pro Perps Delta-Neutral Hedging
-- Continuously tracks combined spot SUI exposure ($\Delta_{\text{spot}}$) across active Cetus + Turbos vaults.
-- Maintains a matching 1x Short on **Bluefin Pro (`SUI-PERP`)** using tick-quantized, slippage-bounded `LIMIT` + `IOC` orders, with instant post-deposit/withdraw re-hedge sync and live margin headroom telemetry (`maxHedgeableNewDepositUsd`).
+---
 
-### 3. Mainnet Deployment (`Move v4`)
-- **Original Package (`VAULT_PACKAGE_ID`):** `0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a`
-- **Upgraded Call Package (v4):** `0x0e6405f42a9e91d3af5b3f8ddcb6ee66558afaba471233d3e61662fb17c40209`
-- **Cetus `0.05%` Vault (`cetus005`):** `0xa6ef82cd00e4cbea40bcdbbe2d557590d73dc0c332478ac43ba6e13ea80441ae`
-- **Turbos `0.05%` Vault (`turbos005`):** `0x08c282087feee1850d6b66c0ceb2e6ad0885a58413d1bd561df19fd851aaac27`
-- **Protocol Fee Treasury (`@bluskysui` / `bluskysui.sui`):** `0xa81ad397c3aadae2ddcfde5cef96aa21d4f445c918f8d819c5ea757aafa8f6db`
+## 🌐 Live Sui Mainnet Deployment
+
+| Component | Package / Object ID |
+| :--- | :--- |
+| **`blusky_dn_vault` Original Type Pkg (`DN_VAULT_PACKAGE_ID`)** | `0xa7c9f7f6dc248fabaf34b592c438c7573ca98775a2b5f3441b81d3322d26abe7` |
+| **`blusky_dn_vault` v4 Call Pkg (`DN_VAULT_CALL_PACKAGE_ID`)** | `0x7e52b0553bc7a8fba3d33f03f1f5d6254b25719f71afc81c89ab5e322f15c2af` |
+| **DN Cetus `0.05%` Vault (`dn_cetus005`)** | `0x81034d8241192e0e9747ad4dfa660560b2536877502c16df183c42679b9baf51` |
+| **DN Turbos `0.05%` Vault (`dn_turbos005`)** | `0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf` |
+| **`blusky_vault` Original Type Pkg (`VAULT_PACKAGE_ID`)** | `0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a` |
+| **`blusky_vault` v7 Call Pkg (`VAULT_CALL_PACKAGE_ID`)** | `0x1b5a912a94e43257b4e31427f5500e2746a900c1903eba2bee849dbd565bc7ad` |
+| **CLMM Cetus `0.05%` Vault (`cetus005`)** | `0xa6ef82cd00e4cbea40bcdbbe2d557590d73dc0c332478ac43ba6e13ea80441ae` |
+| **CLMM Turbos `0.05%` Vault (`turbos005`)** | `0x08c282087feee1850d6b66c0ceb2e6ad0885a58413d1bd561df19fd851aaac27` |
+| **Protocol Fee Treasury (`@bluskysui` / `bluskysui.sui`)** | `0xa81ad397c3aadae2ddcfde5cef96aa21d4f445c918f8d819c5ea757aafa8f6db` |
 
 ---
 
 ## 📁 Repository Structure
 
-- [SUI_FOUNDATION_GRANT_APPLICATION.md](SUI_FOUNDATION_GRANT_APPLICATION.md): Sui Foundation Grant & Security Audit Support application with Mainnet + Testnet proofs.
+- [SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md): Dec 2026 Sui Move v4/v7 security audit report & verified remediations.
 - [CLMM_AUTOMATION_PLAN.md](CLMM_AUTOMATION_PLAN.md): Architectural specification, math, and execution roadmap.
+- `move_dn/`:
+  - `move_dn/Move.toml` & `move_dn/Published.toml`: `blusky_dn_vault` Move 2024 package config and Mainnet (`version = 4`) manifest.
+  - `move_dn/sources/dn_core.move`: DEX-agnostic NAVI Protocol engine, Pyth/NAVI oracle NAV accounting, oracle-anchored `sqrt_price_limit` math, share mint/burn, operator cooldown, and HF/TVL invariants.
+  - `move_dn/sources/dn_cetus.move` & `move_dn/sources/dn_turbos.move`: Cetus & Turbos CLMM + NAVI Delta-Neutral shared vault modules (`deposit_usdc`, `withdraw_usdc`, `withdraw_in_kind`, `rehedge_delta`, `rebalance_range`, `emergency_deleverage`, `harvest_and_supply_fees`).
+  - `move_dn/tests/`: 51 unit & adversarial security tests (`dn_vault_tests.move`, `dn_turbos_tests.move`).
 - `move/`:
-  - `move/Move.toml` & `move/Published.toml`: Sui Move 2024 package config and Mainnet (`version = 4`) / Testnet manifests.
-  - `move/sources/vault.move`: Shared `Vault`, `VaultShare`, `OperatorCap`/`VaultAdminCap`, hot-potato rebalance custody, and permissionless Cetus/Turbos active LP functions.
-  - `move/tests/vault_tests.move`: 36 unit & adversarial security tests.
-  - `move/vendor/`: Vendored Mainnet Cetus, Turbos, `integer_mate`, and `move_stl` interfaces for Move builds/tests.
-- `public/index.html`: Live web dApp UI (Wallet Standard + Slush multi-account picker, CLMM monitor, Bluefin margin capacity & Zap-In/Zap-Out controls).
+  - `move/Move.toml` & `move/Published.toml`: `blusky_vault` Move 2024 package config and Mainnet (`version = 7`) / Testnet manifests.
+  - `move/sources/vault.move`: Shared CLMM `Vault`, `VaultShare`, value-guarded Cetus rebalance (`start_cetus_rebalance` / `finish_cetus_rebalance_checked`), strict custody, and permissionless Cetus/Turbos active LP functions.
+  - `move/tests/vault_tests.move`: 57 unit & adversarial security tests.
+- `public/index.html`: Live web dApp UI (Wallet Standard + Slush multi-account picker, 4-vault selector, NAVI Health Factor & delta-neutral telemetry, Zap-In/Zap-Out controls, and Security & Audits modal).
 - `src/`:
-  - `src/start_production.mjs`: Production supervisor running the web server + autonomous monitor together.
-  - `src/server.mjs`: Dashboard REST API (`/api/status`, `/api/vault/deposit/*`, `/api/vault/withdraw/*`), PTB preparation, and instant post-tx Bluefin hedge sync.
-  - `src/services/monitor.mjs`: Dual-DEX autonomous monitoring & atomic rebalance daemon.
-  - `src/ptb/cetusRebalanceBuilder.mjs` & `src/ptb/rebalanceBuilder.mjs`: Atomic Cetus & Turbos rebalance, Zap-In, and 100% USDC Zap-Out PTB builders.
-  - `src/services/cetus.mjs`, `src/services/turbos.mjs`, `src/services/bluefin.mjs`: On-chain Cetus/Turbos adapters & Bluefin Pro `SUI-PERP` execution/funding engine.
-  - `src/hedging/hedgingEngine.mjs` & `src/hedging/deltaMath.mjs`: Multi-vault delta synchronization and margin health calculation.
+  - `src/start_production.mjs`: Production supervisor running the web server + autonomous keeper together.
+  - `src/server.mjs`: Dashboard REST API (`/api/status`, `/api/vault/deposit/*`, `/api/vault/withdraw/*`, `/api/dn-vault/*`) and PTB preparation.
+  - `src/services/monitor.mjs`: Autonomous CLMM + NAVI Delta-Neutral monitoring, re-hedging, and atomic rebalance keeper.
+  - `src/ptb/dnVaultBuilder.mjs` & `src/ptb/dnTurbosVaultBuilder.mjs`: Atomic NAVI + Cetus / Turbos Delta-Neutral deposit, withdraw, re-hedge, rebalance, and emergency deleverage PTB builders.
+  - `src/ptb/cetusRebalanceBuilder.mjs` & `src/ptb/rebalanceBuilder.mjs`: Atomic Cetus & Turbos CLMM rebalance, Zap-In, and 100% USDC Zap-Out PTB builders.
+  - `src/services/navi.mjs`, `src/services/cetus.mjs`, `src/services/turbos.mjs`: On-chain NAVI Protocol, Cetus, and Turbos live state adapters.
   - `src/strategy/rebalanceMath.mjs`: CLMM tick math, dynamic APR estimation, and Q64.64 `sqrtPriceLimit` slippage bounds.
   - `src/compat/suiClientHook.mjs`: Node 24 ESM compatibility hook bridging legacy `@mysten/sui` v1 exports for Cetus SDK.
 
@@ -59,7 +78,7 @@ cp .env.example .env
 
 ### 2. Run Commands
 ```bash
-# Launch production supervisor (web dashboard + autonomous monitor)
+# Launch production supervisor (web dashboard + autonomous keeper)
 npm run start:prod
 
 # Launch only the web dashboard locally (http://localhost:3000)
@@ -69,10 +88,10 @@ npm run web
 npm run monitor
 npm run monitor:once
 
-# Run Move 2024 unit & adversarial test suite
-sui move test --build-env mainnet --path move
+# Run Move 2024 unit & adversarial test suites (108/108 tests)
+sui move test --path move_dn
+sui move test --path move
 
-# Simulate Bluefin delta re-hedge or CLMM rebalance drift
-npm run simulate:hedge
+# Simulate CLMM rebalance drift
 npm run simulate:drift
 ```
