@@ -4,7 +4,7 @@
 
 BluSky-Sui is a non-custodial concentrated liquidity and **100% on-chain delta-neutral yield protocol** built natively for the **Sui Network**. Using **Programmable Transaction Blocks (PTBs)**, **Mysticeti sub-second finality**, and the **Move 2024 object model**, BluSky-Sui manages active `0.05%` SUI/USDC positions across **Cetus Protocol** and **Turbos Finance**, offering both **CLMM-Only Vaults** and **Self-Funded NAVI Protocol Borrow-Hedged Delta-Neutral Vaults** with zero off-chain perp counterparty risk.
 
-> **Security Status:** **`blusky_dn_vault` v4** (`0x7e52b0...c2af`) and **`blusky_vault` v7** (`0x1b5a91...c7ad`) are live on Sui Mainnet with **108/108** passing Move unit & adversarial tests (**51/51** in `move_dn`, **57/57** in `move`, 0 warnings). See [SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md) for the Dec 2026 internal security audit (all 7 findings remediated & verified on-chain). An **independent third-party security audit** is scheduled prior to lifting public TVL caps (currently capped at **$2,500 per Delta-Neutral vault**).
+> **Security Status:** **`blusky_dn_vault` v4** (`0x7e52b0...c2af`) and **`blusky_vault` v7** (`0x1b5a91...c7ad`) are live on Sui Mainnet with **108/108** passing Move unit & adversarial tests (**51/51** in `move_dn`, **57/57** in `move`, 0 warnings). Two internal pre-audit security reviews have been completed and fully remediated: [SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md) (Dec 2026 — 7/7 fixed) and [SECURITY_AUDIT_INDEPENDENT.md](SECURITY_AUDIT_INDEPENDENT.md) (Nov 2026 Pre-Audit Adversarial Review — 15/15 fixed). An **independent third-party security audit** is scheduled prior to lifting public TVL caps (currently capped at **$2,500 per Delta-Neutral vault**).
 
 ---
 
@@ -44,7 +44,8 @@ BluSky-Sui is a non-custodial concentrated liquidity and **100% on-chain delta-n
 
 ## 📁 Repository Structure
 
-- [SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md): Dec 2026 Sui Move v4/v7 security audit report & verified remediations.
+- [SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md): Pass 2 internal Move v4/v7 security review (Dec 20, 2026 — 7/7 fixed & verified).
+- [SECURITY_AUDIT_INDEPENDENT.md](SECURITY_AUDIT_INDEPENDENT.md): Pass 1 pre-audit adversarial review of CLMM vault & PTB builders (Nov 30, 2026 — 15/15 fixed in v5–v7).
 - [CLMM_AUTOMATION_PLAN.md](CLMM_AUTOMATION_PLAN.md): Architectural specification, math, and execution roadmap.
 - `move_dn/`:
   - `move_dn/Move.toml` & `move_dn/Published.toml`: `blusky_dn_vault` Move 2024 package config and Mainnet (`version = 4`) manifest.

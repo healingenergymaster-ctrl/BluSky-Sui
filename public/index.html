@@ -1422,15 +1422,28 @@
 
         <div class="audit-card audit-card-verified">
           <div class="audit-card-top">
-            <div style="font-weight: 700; font-size: 14px; color: #f8fafc;">Internal Move Security Review (v4 / v7)</div>
+            <div style="font-weight: 700; font-size: 14px; color: #f8fafc;">Pass 2 · Internal Move Security Review (DN v4 &amp; CLMM v7)</div>
             <span class="audit-pill audit-pill-green">● 7/7 Fixed · 108/108 Tests</span>
           </div>
           <p style="font-size: 12px; color: var(--text-muted); line-height: 1.5; margin-bottom: 10px;">
             Object-centric Sui Move &amp; PTB security review completed <strong>Dec 20, 2026</strong> covering <code>blusky_dn_vault</code> v4 (<code>dn_core</code>, <code>dn_cetus</code>, <code>dn_turbos</code>) and <code>blusky_vault</code> v7 (<code>vault.move</code>). All 7 findings (1 Critical, 3 High, 2 Medium, 1 Low) have been patched, unit-tested (<strong>51/51 DN</strong> + <strong>57/57 CLMM</strong> Move tests, 0 warnings), and upgraded live on Sui Mainnet.
           </p>
           <div style="display: flex; gap: 10px; flex-wrap: wrap;">
-            <a class="btn btn-outline" style="padding: 6px 12px; font-size: 12px; text-decoration: none;" href="https://github.com/healingenergymaster-ctrl/BluSky-Sui/blob/master/SECURITY_AUDIT_V4.md" target="_blank" rel="noopener noreferrer">📄 Read Full v4 Audit Report (GitHub) ↗</a>
+            <a class="btn btn-outline" style="padding: 6px 12px; font-size: 12px; text-decoration: none;" href="https://github.com/healingenergymaster-ctrl/BluSky-Sui/blob/master/SECURITY_AUDIT_V4.md" target="_blank" rel="noopener noreferrer">📄 Read v4/v7 Report (GitHub) ↗</a>
             <a class="btn btn-outline" style="padding: 6px 12px; font-size: 12px; text-decoration: none;" href="https://github.com/healingenergymaster-ctrl/BluSky-Sui" target="_blank" rel="noopener noreferrer">💻 Inspect Move Source ↗</a>
+          </div>
+        </div>
+
+        <div class="audit-card audit-card-verified">
+          <div class="audit-card-top">
+            <div style="font-weight: 700; font-size: 14px; color: #f8fafc;">Pass 1 · Pre-Audit Adversarial Review (CLMM &amp; PTB)</div>
+            <span class="audit-pill audit-pill-green">● 15/15 Fixed in v5–v7</span>
+          </div>
+          <p style="font-size: 12px; color: var(--text-muted); line-height: 1.5; margin-bottom: 10px;">
+            Internal adversarial review completed <strong>Nov 30, 2026</strong> covering <code>vault.move</code>, Cetus/Turbos PTB rebalance builders, and <code>rebalanceMath.mjs</code>. All 15 findings (4 Critical, 5 High, 4 Medium, 2 Low) were remediated across <code>blusky_vault</code> v5–v7 with dedicated regression tests in <code>vault_tests.move</code>.
+          </p>
+          <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+            <a class="btn btn-outline" style="padding: 6px 12px; font-size: 12px; text-decoration: none;" href="https://github.com/healingenergymaster-ctrl/BluSky-Sui/blob/master/SECURITY_AUDIT_INDEPENDENT.md" target="_blank" rel="noopener noreferrer">📄 Read Pass 1 Report (GitHub) ↗</a>
           </div>
         </div>
 
