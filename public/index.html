@@ -1019,7 +1019,7 @@
       <!-- Unconnected View -->
       <div id="portfolioUnconnected" style="text-align: center; padding: 14px 10px;">
         <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 14px;">
-          Connect your Sui wallet or launch the 1-Click Demo Investor Wallet to view your personal VaultShares, valuation, and accrued yield.
+          Connect your Sui wallet or launch the 1-Click Demo Investor Wallet to view your personal VaultShares, valuation, and earned yield.
         </p>
         <div style="display: flex; gap: 10px; justify-content: center; flex-wrap: wrap;">
           <button class="btn btn-primary" onclick="openWalletModal()">
@@ -1042,7 +1042,7 @@
           <div class="portfolio-stat">
             <div class="portfolio-stat-title">Current Valuation</div>
             <div class="portfolio-stat-val" id="portValuation" style="color: #ffffff;">$5,035.70</div>
-            <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">USD Value</div>
+            <div id="portValuationSub" style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">USD Value</div>
           </div>
           <div class="portfolio-stat">
             <div class="portfolio-stat-title">VaultShares Owned</div>
@@ -1055,9 +1055,9 @@
             <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Principal USDC</div>
           </div>
           <div class="portfolio-stat">
-            <div class="portfolio-stat-title">Accrued Yield</div>
-            <div class="portfolio-stat-val" id="portYield" style="color: var(--green);">+$35.70</div>
-            <div id="portYieldSub" style="font-size: 11px; color: var(--green); margin-top: 2px;">Compounded in NAV</div>
+            <div class="portfolio-stat-title">Earned Yield</div>
+            <div class="portfolio-stat-val" id="portYield" style="color: var(--green);">+$35.70 <span style="font-size: 13px; opacity: 0.9;">(+0.71%)</span></div>
+            <div id="portYieldSub" style="font-size: 11px; color: var(--green); margin-top: 2px;">LP Fees &amp; Yield · Compounded</div>
           </div>
         </div>
       </div>
@@ -2536,37 +2536,66 @@
       if (pos && pos.hasPosition) {
         userShares = pos.shares;
         document.getElementById('portValuation').textContent = '$' + pos.currentValuationUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const valSubEl = document.getElementById('portValuationSub');
+        if (valSubEl) {
+          const pnlUsd = Number(pos.netPnlUsd ?? pos.accruedYieldExactUsd ?? pos.accruedYieldUsd ?? 0);
+          const pnlPct = pos.netPnlPct !== undefined && pos.netPnlPct !== null
+            ? Number(pos.netPnlPct)
+            : (Number(pos.initialDepositUsd || 0) > 0 ? (pnlUsd / Number(pos.initialDepositUsd)) * 100 : 0);
+          if (pos.hasCostBasis || Math.abs(pnlUsd) >= 0.005) {
+            const sign = pnlUsd >= 0 ? '+' : '-';
+            const absStr = Math.abs(pnlUsd) < 0.05 && Math.abs(pnlUsd) > 0
+              ? Math.abs(pnlUsd).toFixed(4)
+              : Math.abs(pnlUsd).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            valSubEl.textContent = `Net P&L: ${sign}$${absStr} (${sign}${Math.abs(pnlPct).toFixed(2)}%)`;
+            valSubEl.style.color = pnlUsd >= 0 ? 'var(--green)' : 'var(--text-muted)';
+          } else {
+            valSubEl.textContent = 'USD Value';
+            valSubEl.style.color = 'var(--text-muted)';
+          }
+        }
         document.getElementById('portShares').textContent = pos.shares.toLocaleString(undefined, { maximumFractionDigits: isLiveVault ? 0 : 2 });
         document.getElementById('portPoolShare').textContent = `${pos.shareOfPoolPct.toFixed(1)}% of Vault`;
         document.getElementById('portInitial').textContent = '$' + pos.initialDepositUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-        const rawYield = Number(pos.accruedYieldExactUsd ?? pos.accruedYieldUsd ?? 0);
+
+        const fallbackYield = Math.max(0, Number(pos.accruedYieldExactUsd ?? pos.accruedYieldUsd ?? 0));
+        const earnedUsd = pos.earnedYieldUsd !== undefined && pos.earnedYieldUsd !== null
+          ? Math.max(0, Number(pos.earnedYieldUsd))
+          : fallbackYield;
+        const earnedPct = pos.earnedYieldPct !== undefined && pos.earnedYieldPct !== null
+          ? Math.max(0, Number(pos.earnedYieldPct))
+          : (Number(pos.initialDepositUsd || 0) > 0 ? (earnedUsd / Number(pos.initialDepositUsd)) * 100 : 0);
+        const earnedStr = earnedUsd > 0 && earnedUsd < 0.05
+          ? earnedUsd.toFixed(4)
+          : earnedUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
         const yieldEl = document.getElementById('portYield');
-        yieldEl.textContent = rawYield >= 0
-          ? `+$${Math.abs(rawYield) < 0.05 && rawYield > 0 ? rawYield.toFixed(4) : Math.abs(rawYield).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
-          : `-$${Math.abs(rawYield) < 0.05 ? Math.abs(rawYield).toFixed(4) : Math.abs(rawYield).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
-        yieldEl.style.color = rawYield >= 0 ? 'var(--green)' : 'var(--yellow)';
+        yieldEl.innerHTML = `+$${earnedStr} <span style="font-size: 13px; font-weight: 600; opacity: 0.9;">(+${earnedPct.toFixed(2)}%)</span>`;
+        yieldEl.style.color = 'var(--green)';
         const portSub = document.getElementById('portYieldSub');
         if (portSub) {
           const posAnnual = Number(pos.currentValuationUsd || 0) * currentNetApyRate;
           const posMonthly = posAnnual / 12;
-          const feeNote = Number(pos.unclaimedFeeShareUsd || 0) > 0
-            ? `+$${Number(pos.unclaimedFeeShareUsd).toFixed(4)} live CLMM fees · `
-            : '';
-          portSub.textContent = `${feeNote}Est. ~$${posMonthly.toFixed(2)} / mo · ~$${posAnnual.toFixed(2)} / yr`;
-          portSub.style.color = rawYield >= 0 ? 'var(--green)' : 'var(--text-muted)';
+          const srcLabel = pos.isDeltaNeutral ? 'LP Fees + Carry' : 'LP Fees Earned';
+          portSub.textContent = `${srcLabel} · Est. ~$${posMonthly.toFixed(2)} / mo · ~$${posAnnual.toFixed(2)} / yr`;
+          portSub.style.color = 'var(--green)';
         }
       } else {
         userShares = 0;
         document.getElementById('portValuation').textContent = '$0.00';
+        const valSubEl = document.getElementById('portValuationSub');
+        if (valSubEl) {
+          valSubEl.textContent = 'USD Value';
+          valSubEl.style.color = 'var(--text-muted)';
+        }
         document.getElementById('portShares').textContent = '0';
         document.getElementById('portPoolShare').textContent = '0.0% of Vault';
         document.getElementById('portInitial').textContent = '$0.00';
         const yieldEl = document.getElementById('portYield');
-        yieldEl.textContent = '+$0.00';
+        yieldEl.innerHTML = '+$0.00 <span style="font-size: 13px; font-weight: 600; opacity: 0.9;">(+0.00%)</span>';
         yieldEl.style.color = 'var(--green)';
         const portSub = document.getElementById('portYieldSub');
         if (portSub) {
-          portSub.textContent = 'Compounded in NAV';
+          portSub.textContent = 'LP Fees & Yield · Compounded';
           portSub.style.color = 'var(--green)';
         }
       }

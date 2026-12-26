@@ -23,6 +23,8 @@ services:
         sync: false
       - key: VAULT_CALL_PACKAGE_ID
         sync: false
+      - key: VAULT_CHECKED_CETUS_REBALANCE
+        value: "true"
       - key: VAULT_UPGRADE_CAP
         sync: false
       - key: CETUS005_VAULT_OBJECT_ID
@@ -76,7 +78,9 @@ services:
       - key: DN_REHEDGE_URGENT_HF
         value: "1.58"
       - key: DN_REHEDGE_COOLDOWN_MINUTES
-        value: "60"
+        value: "240"
+      - key: DN_REHEDGE_CONFIRM_MINUTES
+        value: "30"
       - key: DN_REHEDGE_URGENT_COOLDOWN_MINUTES
         value: "20"
       - key: DN_REBALANCE_COOLDOWN_MINUTES

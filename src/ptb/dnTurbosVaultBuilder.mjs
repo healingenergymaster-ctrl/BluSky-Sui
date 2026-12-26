@@ -226,7 +226,8 @@ export class DnTurbosVaultPtbBuilder {
     const rehedgeMinSui = Number(dnCfgTuning.rehedgeMinSui || 2.0);
     const rehedgeUrgentDriftPct = Number(dnCfgTuning.rehedgeUrgentDriftPct || 35.0);
     const rehedgeUrgentHf = Number(dnCfgTuning.rehedgeUrgentHf || 1.58);
-    const rehedgeCooldownMinutes = Number(dnCfgTuning.rehedgeCooldownMinutes || 60);
+    const rehedgeCooldownMinutes = Number(dnCfgTuning.rehedgeCooldownMinutes || 240);
+    const rehedgeConfirmMinutes = Number(dnCfgTuning.rehedgeConfirmMinutes ?? 30);
     const rehedgeUrgentCooldownMinutes = Number(dnCfgTuning.rehedgeUrgentCooldownMinutes || 20);
     const netDeltaNavPct = navUsd > 0 ? (Math.abs(netDeltaUsd) / navUsd) * 100 : 0;
 
@@ -383,6 +384,7 @@ export class DnTurbosVaultPtbBuilder {
         urgentDriftPct: rehedgeUrgentDriftPct,
         urgentHf: rehedgeUrgentHf,
         cooldownMinutes: rehedgeCooldownMinutes,
+        confirmMinutes: rehedgeConfirmMinutes,
         urgentCooldownMinutes: rehedgeUrgentCooldownMinutes
       },
       pool

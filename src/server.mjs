@@ -88,11 +88,13 @@ const STATUS_STALE_TTL_MS = 90_000;
 const dnStatusCache = new Map();
 const dnStatusInflight = new Map();
 const dnCostBasisCache = new Map();
+const dnHarvestFeesCache = new Map();
 const DN_STATUS_FRESH_TTL_MS = 15_000;
 const DN_STATUS_STALE_TTL_MS = 90_000;
 const DN_COST_BASIS_TTL_MS = 60_000;
+const DN_HARVEST_FEES_TTL_MS = 60_000;
 
-async function fetchDnUserCostBasisUsd(userAddress, vaultId, packageId, userSharesNum, dex = 'cetus') {
+async function fetchDnUserCostBasis(userAddress, vaultId, packageId, userSharesNum, dex = 'cetus') {
   if (!userAddress || !vaultId || !packageId || !(userSharesNum > 0)) return null;
   const cacheKey = `${vaultId.toLowerCase()}:${userAddress.toLowerCase()}`;
   const cached = dnCostBasisCache.get(cacheKey);
@@ -145,11 +147,15 @@ async function fetchDnUserCostBasisUsd(userAddress, vaultId, packageId, userShar
 
     let costBasisUsd = 0;
     let trackedShares = 0;
+    let firstActiveDepositTs = 0;
     for (const item of timeline) {
       if (item.kind === 'deposit') {
         const depUsd = Number(item.j.deposit_quote_raw || 0) / 1e6;
         const minted = Number(item.j.shares_minted || 0);
         if (depUsd > 0 && minted > 0) {
+          if (trackedShares <= 0 || firstActiveDepositTs <= 0) {
+            firstActiveDepositTs = item.ts;
+          }
           costBasisUsd += depUsd;
           trackedShares += minted;
         }
@@ -159,14 +165,23 @@ async function fetchDnUserCostBasisUsd(userAddress, vaultId, packageId, userShar
           const burnFrac = Math.min(1, burned / trackedShares);
           costBasisUsd = Math.max(0, costBasisUsd * (1 - burnFrac));
           trackedShares = Math.max(0, trackedShares - burned);
+          if (trackedShares <= 1) {
+            trackedShares = 0;
+            costBasisUsd = 0;
+            firstActiveDepositTs = 0;
+          }
         }
       }
     }
 
-    const value = (trackedShares > 0 && costBasisUsd > 0)
+    const resolvedUsd = (trackedShares > 0 && costBasisUsd > 0)
       ? (Math.abs(trackedShares - userSharesNum) / userSharesNum <= 0.1
           ? costBasisUsd
           : costBasisUsd * (userSharesNum / trackedShares))
+      : null;
+
+    const value = resolvedUsd !== null
+      ? { costBasisUsd: resolvedUsd, firstActiveDepositTs }
       : null;
 
     if (value !== null) {
@@ -176,6 +191,70 @@ async function fetchDnUserCostBasisUsd(userAddress, vaultId, packageId, userShar
   } catch {
     return null;
   }
+}
+
+async function fetchDnHarvestedLpFeesSinceUsd(vaultId, packageId, dex, sinceTs, currentPrice) {
+  if (!vaultId || !packageId || !(sinceTs > 0)) return 0;
+  const cacheKey = `${vaultId.toLowerCase()}:${dex}`;
+  const cached = dnHarvestFeesCache.get(cacheKey);
+  let events = null;
+
+  if (cached && Date.now() - cached.ts < DN_HARVEST_FEES_TTL_MS) {
+    events = cached.events;
+  } else {
+    try {
+      const harvestType = dex === 'turbos'
+        ? `${packageId}::dn_turbos::DnTurbosFeeHarvestedEvent`
+        : `${packageId}::dn_cetus::DnFeeHarvestedEvent`;
+      const targetVaultLc = vaultId.toLowerCase();
+      const collected = [];
+      let cursor = null;
+
+      for (let page = 0; page < 3; page++) {
+        const query = `
+          query($type: String!, $before: String) {
+            events(filter: { type: $type }, last: 50, before: $before) {
+              pageInfo { hasPreviousPage startCursor }
+              nodes { timestamp contents { json } }
+            }
+          }
+        `;
+        const res = await fetch(SUI_CONFIG.graphqlUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ query, variables: { type: harvestType, before: cursor } }),
+          signal: AbortSignal.timeout(5000)
+        });
+        const json = await res.json();
+        const conn = json?.data?.events;
+        const nodes = conn?.nodes || [];
+        for (const n of nodes) {
+          const j = n?.contents?.json;
+          if (!j) continue;
+          if (j.vault_id && String(j.vault_id).toLowerCase() !== targetVaultLc) continue;
+          const ts = new Date(n.timestamp || 0).getTime();
+          const netQuote = Math.max(0, Number(j.gross_quote || 0) - Number(j.perf_fee_quote || 0)) / 1e6;
+          const netBase = Math.max(0, Number(j.gross_base || 0) - Number(j.perf_fee_base || 0)) / 1e9;
+          collected.push({ ts, netQuote, netBase });
+        }
+        const oldestTs = nodes.length > 0 ? new Date(nodes[0].timestamp || 0).getTime() : 0;
+        if (!conn?.pageInfo?.hasPreviousPage || (oldestTs > 0 && oldestTs < sinceTs)) break;
+        cursor = conn.pageInfo.startCursor;
+      }
+      events = collected;
+      dnHarvestFeesCache.set(cacheKey, { events, ts: Date.now() });
+    } catch {
+      events = cached?.events || [];
+    }
+  }
+
+  let totalUsd = 0;
+  for (const ev of (events || [])) {
+    if (ev.ts >= sinceTs) {
+      totalUsd += ev.netQuote + ev.netBase * currentPrice;
+    }
+  }
+  return totalUsd;
 }
 
 let operatorGasCache = { data: null, ts: 0 };
@@ -477,23 +556,52 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
     const userSharesNum = uPos ? Number(uPos.shares || '0') : 0;
     const equityUsd = uPos ? Number(uPos.equityUsd || 0) : 0;
     const hasPos = userSharesNum > 0;
-    const liveCostBasisUsd = hasPos
-      ? await fetchDnUserCostBasisUsd(userAddress, snap.vaultId, snap.packageId, userSharesNum, dnEntry.dex)
+    const shareFraction = totalSharesNum > 0 ? userSharesNum / totalSharesNum : 0;
+    const costInfo = hasPos
+      ? await fetchDnUserCostBasis(userAddress, snap.vaultId, snap.packageId, userSharesNum, dnEntry.dex)
       : null;
-    const initialDepositUsd = hasPos ? (liveCostBasisUsd !== null ? liveCostBasisUsd : equityUsd) : 0;
+    const initialDepositUsd = hasPos ? (costInfo ? costInfo.costBasisUsd : equityUsd) : 0;
     const pnlUsd = hasPos ? Math.round((equityUsd - initialDepositUsd) * 10000) / 10000 : 0;
+    const pnlPct = hasPos && initialDepositUsd > 0 ? Math.round((pnlUsd / initialDepositUsd) * 10000) / 100 : 0;
+
+    let earnedYieldUsd = 0;
+    if (hasPos && costInfo?.firstActiveDepositTs > 0) {
+      const vaultHarvestedLpUsd = await fetchDnHarvestedLpFeesSinceUsd(
+        snap.vaultId,
+        snap.packageId,
+        dnEntry.dex,
+        costInfo.firstActiveDepositTs,
+        livePrice
+      );
+      const userLpFeesUsd = vaultHarvestedLpUsd * shareFraction;
+      const elapsedDays = Math.max(0, (Date.now() - costInfo.firstActiveDepositTs) / 86_400_000);
+      const naviCarryRate = Math.max(0, Number(apy.naviCarryApr || 0)) / 100;
+      const naviCarryUsd = initialDepositUsd * naviCarryRate * (elapsedDays / 365);
+      earnedYieldUsd = Math.max(0, userLpFeesUsd + naviCarryUsd);
+    } else if (hasPos && pnlUsd > 0) {
+      earnedYieldUsd = pnlUsd;
+    }
+    const earnedYieldPct = hasPos && initialDepositUsd > 0
+      ? Math.round((earnedYieldUsd / initialDepositUsd) * 10000) / 100
+      : 0;
+
     userPosition = {
       address: userAddress,
       hasPosition: hasPos,
       shares: userSharesNum,
       shareObjects: uPos?.shareObjects || [],
-      shareOfPoolPct: totalSharesNum > 0 ? Math.round((userSharesNum / totalSharesNum) * 10000) / 100 : 0,
+      shareOfPoolPct: Math.round(shareFraction * 10000) / 100,
       currentValuationUsd: Math.round(equityUsd * 10000) / 10000,
       initialDepositUsd: Math.round(initialDepositUsd * 10000) / 10000,
+      earnedYieldUsd: Math.round(earnedYieldUsd * 10000) / 10000,
+      earnedYieldPct,
+      netPnlUsd: pnlUsd,
+      netPnlPct: pnlPct,
       accruedYieldUsd: Math.round(pnlUsd * 100) / 100,
       accruedYieldExactUsd: pnlUsd,
-      hasCostBasis: liveCostBasisUsd !== null,
-      unclaimedFeeShareUsd: 0
+      hasCostBasis: costInfo !== null,
+      unclaimedFeeShareUsd: 0,
+      isDeltaNeutral: true
     };
   }
 

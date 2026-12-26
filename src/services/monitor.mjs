@@ -36,8 +36,8 @@ export class PositionMonitor {
     this.dnTurbosVaultStatus = null;
     this.dnVaults = {};
     this.dnTimers = {
-      dn_cetus005: { lastRehedgeAt: 0, lastRebalanceAt: 0, lastHarvestAt: 0, rangeDriftSince: 0, consecutiveErrors: 0, backoffUntil: 0, lastErrorMessage: null },
-      dn_turbos005: { lastRehedgeAt: 0, lastRebalanceAt: 0, lastHarvestAt: 0, rangeDriftSince: 0, consecutiveErrors: 0, backoffUntil: 0, lastErrorMessage: null }
+      dn_cetus005: { lastRehedgeAt: 0, lastRebalanceAt: 0, lastHarvestAt: 0, rangeDriftSince: 0, rehedgeDriftSince: 0, consecutiveErrors: 0, backoffUntil: 0, lastErrorMessage: null },
+      dn_turbos005: { lastRehedgeAt: 0, lastRebalanceAt: 0, lastHarvestAt: 0, rangeDriftSince: 0, rehedgeDriftSince: 0, consecutiveErrors: 0, backoffUntil: 0, lastErrorMessage: null }
     };
     this.clmmDriftTimers = {};
     this.operatorGasStatus = null;
@@ -789,7 +789,8 @@ export class PositionMonitor {
       };
 
       const now = Date.now();
-      const cooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeCooldownMinutes || 60) * 60_000;
+      const cooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeCooldownMinutes || 240) * 60_000;
+      const rehedgeConfirmMs = Math.max(0, Number(SUI_CONFIG.dnVault?.rehedgeConfirmMinutes ?? 30)) * 60_000;
       const urgentCooldownMs = Number(SUI_CONFIG.dnVault?.rehedgeUrgentCooldownMinutes || 20) * 60_000;
       const rebalanceCooldownMs = Number(SUI_CONFIG.dnVault?.rebalanceCooldownMinutes || 60) * 60_000;
       const rangeConfirmMs = Math.max(0, Number(SUI_CONFIG.dnVault?.rebalanceConfirmMinutes ?? 30)) * 60_000;
@@ -803,6 +804,9 @@ export class PositionMonitor {
 
       if (!snap.actions.isRangeRebalanceNeeded) {
         timers.rangeDriftSince = 0;
+      }
+      if (!snap.actions.shouldRehedge) {
+        timers.rehedgeDriftSince = 0;
       }
 
       let lastError = null;
@@ -880,36 +884,74 @@ export class PositionMonitor {
             } else if (snap.actions.shouldRehedge) {
               const elapsed = now - timers.lastRehedgeAt;
               const effectiveCooldownMs = snap.actions.isUrgentRehedge ? urgentCooldownMs : cooldownMs;
-              if (timers.lastRehedgeAt > 0 && elapsed < effectiveCooldownMs) {
-                cooldownRemainingSec = Math.ceil((effectiveCooldownMs - elapsed) / 1000);
-                actionTaken = 'COOLDOWN_HOLD';
-              } else {
-                const tx = await builder.buildRehedgeDeltaTx({
-                  operatorAddress: ownerAddress,
-                  vaultId: dnCfg.vaultObjectId,
-                  operatorCapId: dnCfg.operatorCapId,
-                  ...poolOverride
-                });
-                const res = await executeTx(tx, 'REHEDGE_DELTA');
-                actionTaken = `REHEDGE_${res.mode}`;
-                lastDigest = res.digest;
-                timers.lastRehedgeAt = now;
-                timers.lastHarvestAt = now;
-                timers.consecutiveErrors = 0;
-                timers.backoffUntil = 0;
-                timers.lastErrorMessage = null;
+              let waitingRehedgeConfirm = false;
+              if (!snap.actions.isUrgentRehedge && rehedgeConfirmMs > 0) {
+                if (!timers.rehedgeDriftSince) timers.rehedgeDriftSince = now;
+                const driftHeldMs = now - timers.rehedgeDriftSince;
+                if (driftHeldMs < rehedgeConfirmMs) {
+                  cooldownRemainingSec = Math.ceil((rehedgeConfirmMs - driftHeldMs) / 1000);
+                  actionTaken = 'REHEDGE_CONFIRM_WAIT';
+                  waitingRehedgeConfirm = true;
+                }
+              }
+              if (!waitingRehedgeConfirm) {
+                if (timers.lastRehedgeAt > 0 && elapsed < effectiveCooldownMs) {
+                  cooldownRemainingSec = Math.ceil((effectiveCooldownMs - elapsed) / 1000);
+                  actionTaken = 'COOLDOWN_HOLD';
+                } else {
+                  const tx = await builder.buildRehedgeDeltaTx({
+                    operatorAddress: ownerAddress,
+                    vaultId: dnCfg.vaultObjectId,
+                    operatorCapId: dnCfg.operatorCapId,
+                    ...poolOverride
+                  });
+                  const res = await executeTx(tx, 'REHEDGE_DELTA');
+                  actionTaken = `REHEDGE_${res.mode}`;
+                  lastDigest = res.digest;
+                  timers.lastRehedgeAt = now;
+                  timers.lastHarvestAt = now;
+                  timers.rehedgeDriftSince = 0;
+                  timers.consecutiveErrors = 0;
+                  timers.backoffUntil = 0;
+                  timers.lastErrorMessage = null;
+                }
               }
             } else if (snap.positionId && (timers.lastHarvestAt === 0 || (now - timers.lastHarvestAt) >= harvestIntervalMs)) {
-              const pendingFees = dex === 'turbos'
-                ? await this.turbosService
-                    .getVaultAccruedFees(null, snap.pool, null, ownerAddress, snap.innerPosition)
-                    .catch(() => null)
-                : await this.cetusService
-                    .getAccruedFees(snap.cetusPoolId, snap.positionId, snap.currentPrice)
-                    .catch(() => null);
-              const pendingUsd = Number(pendingFees?.totalFeesUsd || 0);
+              let pendingUsd = 0;
+              let harvestSimOk = true;
+              if (dex === 'turbos') {
+                const pendingFees = await this.turbosService
+                  .getVaultAccruedFees(null, snap.pool, null, ownerAddress, snap.innerPosition)
+                  .catch(() => null);
+                pendingUsd = Number(pendingFees?.totalFeesUsd || 0);
+              } else {
+                // Simulate real on-chain `dn_cetus::harvest_and_supply_fees` (zero gas) instead of simulated stub
+                try {
+                  const probeTx = builder.buildHarvestFeesTx({
+                    callerAddress: ownerAddress,
+                    vaultId: dnCfg.vaultObjectId,
+                    ...poolOverride
+                  });
+                  const sim = await grpcClient.simulateTransaction({
+                    transaction: probeTx,
+                    checksEnabled: false,
+                    include: { events: true }
+                  });
+                  const simRec = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;
+                  harvestSimOk = Boolean(simRec?.status?.success);
+                  const feeEv = (simRec?.events || []).find((e) => String(e.eventType || '').includes('DnFeeHarvestedEvent'));
+                  if (feeEv?.json) {
+                    const gq = Number(feeEv.json.gross_quote || 0) / 1e6;
+                    const gb = Number(feeEv.json.gross_base || 0) / 1e9;
+                    pendingUsd = gq + gb * Number(snap.currentPrice || 0);
+                  }
+                } catch {
+                  harvestSimOk = false;
+                  pendingUsd = 0;
+                }
+              }
               const overdue24h = timers.lastHarvestAt > 0 && (now - timers.lastHarvestAt) >= 24 * 3_600_000;
-              if (pendingUsd >= harvestMinFeeUsd || overdue24h) {
+              if (harvestSimOk && (pendingUsd >= harvestMinFeeUsd || (overdue24h && pendingUsd >= 0.01))) {
                 const tx = builder.buildHarvestFeesTx({
                   callerAddress: ownerAddress,
                   vaultId: dnCfg.vaultObjectId,
