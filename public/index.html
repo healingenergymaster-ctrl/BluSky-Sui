@@ -2568,8 +2568,14 @@
         const earnedStr = earnedUsd > 0 && earnedUsd < 0.05
           ? earnedUsd.toFixed(4)
           : earnedUsd.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+        const earnedApr = pos.earnedYieldApr !== undefined && pos.earnedYieldApr !== null
+          ? Math.max(0, Number(pos.earnedYieldApr))
+          : null;
+        const rateBadge = earnedApr !== null
+          ? `(${earnedApr.toFixed(1)}% APR)`
+          : `(+${earnedPct.toFixed(2)}%)`;
         const yieldEl = document.getElementById('portYield');
-        yieldEl.innerHTML = `+$${earnedStr} <span style="font-size: 13px; font-weight: 600; opacity: 0.9;">(+${earnedPct.toFixed(2)}%)</span>`;
+        yieldEl.innerHTML = `+$${earnedStr} <span style="font-size: 13px; font-weight: 600; opacity: 0.9;">${rateBadge}</span>`;
         yieldEl.style.color = 'var(--green)';
         const portSub = document.getElementById('portYieldSub');
         if (portSub) {

@@ -565,6 +565,7 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
     const pnlPct = hasPos && initialDepositUsd > 0 ? Math.round((pnlUsd / initialDepositUsd) * 10000) / 100 : 0;
 
     let earnedYieldUsd = 0;
+    let elapsedDays = 0;
     if (hasPos && costInfo?.firstActiveDepositTs > 0) {
       const vaultHarvestedLpUsd = await fetchDnHarvestedLpFeesSinceUsd(
         snap.vaultId,
@@ -574,7 +575,7 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
         livePrice
       );
       const userLpFeesUsd = vaultHarvestedLpUsd * shareFraction;
-      const elapsedDays = Math.max(0, (Date.now() - costInfo.firstActiveDepositTs) / 86_400_000);
+      elapsedDays = Math.max(0, (Date.now() - costInfo.firstActiveDepositTs) / 86_400_000);
       const naviCarryRate = Math.max(0, Number(apy.naviCarryApr || 0)) / 100;
       const naviCarryUsd = initialDepositUsd * naviCarryRate * (elapsedDays / 365);
       earnedYieldUsd = Math.max(0, userLpFeesUsd + naviCarryUsd);
@@ -584,6 +585,9 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
     const earnedYieldPct = hasPos && initialDepositUsd > 0
       ? Math.round((earnedYieldUsd / initialDepositUsd) * 10000) / 100
       : 0;
+    const earnedYieldApr = hasPos && initialDepositUsd > 0 && elapsedDays >= 1
+      ? Math.round((earnedYieldUsd / initialDepositUsd) * (365 / elapsedDays) * 1000) / 10
+      : null;
 
     userPosition = {
       address: userAddress,
@@ -595,6 +599,8 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
       initialDepositUsd: Math.round(initialDepositUsd * 10000) / 10000,
       earnedYieldUsd: Math.round(earnedYieldUsd * 10000) / 10000,
       earnedYieldPct,
+      earnedYieldApr,
+      positionAgeDays: Math.round(elapsedDays * 10) / 10,
       netPnlUsd: pnlUsd,
       netPnlPct: pnlPct,
       accruedYieldUsd: Math.round(pnlUsd * 100) / 100,

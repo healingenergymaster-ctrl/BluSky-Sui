@@ -582,7 +582,9 @@ export class VaultApiService {
         const netPnlPct = initialDepositUsd > 0 ? Math.round((netPnlUsd / initialDepositUsd) * 10000) / 100 : 0;
 
         let compoundedFeeShareUsd = 0;
+        let elapsedDays = 0;
         if (userSharesRaw > 0n && costInfo?.firstActiveDepositTs > 0) {
+          elapsedDays = Math.max(0, (Date.now() - costInfo.firstActiveDepositTs) / 86_400_000);
           const vaultCompoundedUsd = await this._fetchVaultCompoundedFeesSinceUsd(
             vaultSnapshot,
             costInfo.firstActiveDepositTs,
@@ -594,6 +596,9 @@ export class VaultApiService {
         const earnedYieldPct = initialDepositUsd > 0
           ? Math.round((earnedYieldUsd / initialDepositUsd) * 10000) / 100
           : 0;
+        const earnedYieldApr = initialDepositUsd > 0 && elapsedDays >= 1
+          ? Math.round((earnedYieldUsd / initialDepositUsd) * (365 / elapsedDays) * 1000) / 10
+          : null;
 
         return {
           userAddress: userAddress.toLowerCase(),
@@ -602,6 +607,8 @@ export class VaultApiService {
           currentValuationUsd: Math.round(currentValuationUsd * 100) / 100,
           earnedYieldUsd: Math.round(earnedYieldUsd * 10000) / 10000,
           earnedYieldPct,
+          earnedYieldApr,
+          positionAgeDays: Math.round(elapsedDays * 10) / 10,
           netPnlUsd: Math.round(netPnlUsd * 10000) / 10000,
           netPnlPct,
           accruedYieldUsd: Math.round(netPnlUsd * 100) / 100,
