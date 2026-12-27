@@ -1601,26 +1601,53 @@
     const discoveredStandardWallets = [];
     let activeStandardWallet = null; // { wallet, account }
 
+    function isSuiAddress(addr) {
+      return typeof addr === 'string' && /^0x[0-9a-fA-F]{40,66}$/.test(addr.trim());
+    }
+
+    function isSuiAccount(a) {
+      if (!a || !isSuiAddress(a.address)) return false;
+      if (Array.isArray(a.chains) && a.chains.length > 0) {
+        return a.chains.some((c) => String(c).toLowerCase().startsWith('sui:'));
+      }
+      return true;
+    }
+
+    function isSuiStandardWallet(w) {
+      if (!w || !w.name) return false;
+      const chains = Array.isArray(w.chains) ? w.chains : [];
+      const feats = w.features || {};
+      const hasSuiChain = chains.some((c) => String(c).toLowerCase().startsWith('sui:'));
+      const hasSuiFeature = Boolean(
+        feats['sui:signTransaction'] ||
+        feats['sui:signTransactionBlock'] ||
+        feats['sui:signAndExecuteTransaction'] ||
+        feats['sui:signAndExecuteTransactionBlock']
+      );
+      return hasSuiChain || hasSuiFeature;
+    }
+
     function registerStandardWallets(...wallets) {
       const added = [];
       for (const w of wallets.flat()) {
-        if (!w || !w.name) continue;
-        const chains = Array.isArray(w.chains) ? w.chains : [];
-        const feats = w.features || {};
-        const isSui =
-          chains.some((c) => String(c).startsWith('sui:')) ||
-          Boolean(feats['sui:signTransaction'] || feats['sui:signTransactionBlock'] || feats['standard:connect']);
-        if (!isSui) continue;
+        if (!isSuiStandardWallet(w)) continue;
         if (w.id === 'com.mystenlabs.suiwallet') {
           const webIdx = discoveredStandardWallets.findIndex((x) => x.id === 'com.mystenlabs.suiwallet.web');
           if (webIdx >= 0) discoveredStandardWallets.splice(webIdx, 1);
         }
-        const alreadyRegistered = discoveredStandardWallets.some((x) =>
+        const existingIdx = discoveredStandardWallets.findIndex((x) =>
           (w.id && x.id) ? x.id === w.id : x.name === w.name
         );
-        if (!alreadyRegistered) {
+        if (existingIdx < 0) {
           discoveredStandardWallets.push(w);
           added.push(w);
+        } else {
+          // Prefer an adapter that explicitly exposes sui:signTransaction
+          const prev = discoveredStandardWallets[existingIdx];
+          if (!prev.features?.['sui:signTransaction'] && w.features?.['sui:signTransaction']) {
+            discoveredStandardWallets[existingIdx] = w;
+            added.push(w);
+          }
         }
       }
       renderDetectedWallets();
@@ -2780,9 +2807,9 @@
     }
 
     async function signPreparedTxWithWallet(signingCtx, txJson) {
+      const txWrapper = { toJSON: async () => txJson, serialize: () => txJson };
       if (signingCtx.legacyProvider) {
         const p = signingCtx.legacyProvider;
-        const txWrapper = { toJSON: async () => txJson };
         if (p.signTransaction) {
           const res = await p.signTransaction({ transaction: txWrapper, chain: `sui:${currentNetwork || 'mainnet'}` });
           return { bytes: res.bytes, signature: res.signature };
@@ -2792,7 +2819,6 @@
       }
       const { wallet, account } = signingCtx;
       const chainId = `sui:${currentNetwork || 'mainnet'}`;
-      const txWrapper = { toJSON: async () => txJson };
       if (wallet.features?.['sui:signTransaction']) {
         const res = await wallet.features['sui:signTransaction'].signTransaction({
           account,
@@ -3227,7 +3253,7 @@
       try {
         eventsFeat.on('change', ({ accounts }) => {
           if (!accounts || !currentWallet || currentWallet.walletName !== w.name) return;
-          const suiAccs = accounts.filter((a) => !a.chains?.length || a.chains.some((c) => String(c).startsWith('sui:')));
+          const suiAccs = accounts.filter(isSuiAccount);
           if (suiAccs.length === 0) return;
           const stillPresent = suiAccs.find((a) => a.address.toLowerCase() === currentWallet.address.toLowerCase());
           if (!stillPresent || suiAccs.length === 1) {
@@ -3244,11 +3270,11 @@
         const connectFeat = w.features?.['standard:connect'];
         const res = connectFeat ? await connectFeat.connect() : { accounts: w.accounts || [] };
         const accounts = res?.accounts || w.accounts || [];
-        const suiAccs = accounts.filter((a) => !a.chains?.length || a.chains.some((c) => String(c).startsWith('sui:')));
-        const list = suiAccs.length > 0 ? suiAccs : accounts;
-        if (list.length === 0 || !list[0]?.address) {
-          throw new Error(`No Sui accounts returned by ${w.name}`);
+        const suiAccs = accounts.filter(isSuiAccount);
+        if (suiAccs.length === 0) {
+          throw new Error(`No Sui accounts returned by ${w.name}. Make sure the Sui network is selected in ${w.name} and reconnect.`);
         }
+        const list = suiAccs;
         if (list.length === 1) {
           selectStandardAccount(w, list[0]);
           return;
