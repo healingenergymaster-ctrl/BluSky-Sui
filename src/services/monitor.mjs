@@ -119,19 +119,19 @@ export class PositionMonitor {
         hedgingEnabled: SUI_CONFIG.hedging.enabled,
         primaryDex: this.primaryDex,
         vaultId: liveVaultSnapshot?.vaultId || SUI_CONFIG.vault.objectId,
-        positionNftId: primaryAnalysis.position?.nftId || null,
+        positionNftId: primaryAnalysis?.position?.nftId || null,
         isRebalancing: Boolean(liveVaultSnapshot?.isRebalancing),
         price: record.price,
-        lowerPrice: primaryAnalysis.rangeMetrics?.priceLower,
-        upperPrice: primaryAnalysis.rangeMetrics?.priceUpper,
-        lowerTick: primaryAnalysis.position?.lowerTick,
-        upperTick: primaryAnalysis.position?.upperTick,
+        lowerPrice: primaryAnalysis?.rangeMetrics?.priceLower,
+        upperPrice: primaryAnalysis?.rangeMetrics?.priceUpper,
+        lowerTick: primaryAnalysis?.position?.lowerTick,
+        upperTick: primaryAnalysis?.position?.upperTick,
         progressPct: record.progressPct,
         nearestBoundaryPct: record.nearestBoundaryPct,
         inRange: record.inRange,
         isDriftTriggered: record.isDriftTriggered,
         feesUsd: record.feesUsd,
-        viabilityReason: primaryAnalysis.viability?.reason || '',
+        viabilityReason: primaryAnalysis?.viability?.reason || '',
         actionTaken: record.actionTaken,
         lastDigest: record.executionResult?.digest || null,
         yieldRouting: record.yieldRouting,
@@ -465,6 +465,34 @@ export class PositionMonitor {
       this._persistStatus(record, primaryAnalysis, preferred.liveVaultSnapshot);
       if (this.onEvent) this.onEvent(record, primaryAnalysis, hedgeReport);
       return { record, primaryAnalysis, cetusAnalysis, turbosAnalysis, hedgeReport, dnVault: this.dnVaultStatus };
+    }
+
+    if (isLiveMode && activeVaults.length === 0) {
+      // DN-only LIVE mode (legacy CLMM vaults retired): run on-chain Delta-Neutral keeper cleanly
+      const dnStatus = await this.evaluateDnVaultCycle(isLiveMode, ownerAddress);
+      const record = {
+        cycle: this.cycleCount,
+        timestamp,
+        primaryDex: 'cetus',
+        monitoredVaults: dnStatus ? ['dn_cetus005'] : [],
+        price: dnStatus?.price || 0,
+        inRange: dnStatus?.inRange ?? true,
+        progressPct: dnStatus?.progressPct ?? 50,
+        nearestBoundaryPct: dnStatus?.nearestBoundaryPct ?? 50,
+        feesUsd: dnStatus?.feesUsd || 0,
+        isDriftTriggered: false,
+        isViable: true,
+        shouldRebalance: false,
+        yieldRouting: null,
+        hedgeReport: null,
+        actionTaken: dnStatus?.actionTaken || 'HOLD',
+        executionResult: null
+      };
+      this.history.push(record);
+      if (this.history.length > 50) this.history.shift();
+      this._persistStatus(record, null, null);
+      if (this.onEvent) this.onEvent(record, null, null);
+      return { record, primaryAnalysis: null, cetusAnalysis: null, turbosAnalysis: null, hedgeReport: null, dnVault: this.dnVaultStatus };
     }
 
     // DRY_RUN / offline simulation path

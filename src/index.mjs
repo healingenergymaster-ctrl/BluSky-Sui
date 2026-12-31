@@ -27,6 +27,12 @@ function renderAsciiRangeBar(progressPct, width = 30) {
 }
 
 function displayDashboard(analysis, record, hedgeReport) {
+  if (!analysis) {
+    console.log(
+      `🛡️ [DN Keeper] Cycle #${record.cycle} · ${record.timestamp} · Vaults: ${(record.monitoredVaults || []).join(', ') || 'none'} · Action: ${record.actionTaken}`
+    );
+    return;
+  }
   if (process.stdout.isTTY) {
     console.clear();
   }

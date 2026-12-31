@@ -517,7 +517,7 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
 
   const availableVaults = [
     ...dnBarEntries,
-    {
+    ...(!catalog.cetus005.retired ? [{
       key: 'cetus005',
       label: catalog.cetus005.label,
       shortLabel: catalog.cetus005.shortLabel,
@@ -529,7 +529,7 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
       deployed: Boolean(catalog.cetus005.objectId),
       grossApr: cetus005Gross,
       netApy: cetus005Net
-    },
+    }] : []),
     ...(SUI_CONFIG.turbosEnabled ? [{
       key: 'turbos005',
       label: catalog.turbos005.label,
@@ -1066,10 +1066,15 @@ function resolveScenarioPrice(livePrice, scenario) {
 }
 
 async function getLiveState(userAddress = null, vaultKey = null, bypassCache = false) {
-  const effectiveVaultKey = !SUI_CONFIG.turbosEnabled && vaultKey === 'dn_turbos005'
-    ? 'dn_cetus005'
-    : (!SUI_CONFIG.turbosEnabled && vaultKey === 'turbos005' ? 'cetus005' : vaultKey);
+  const catalogForRoute = getVaultCatalog();
+  const clmmRetired = Boolean(catalogForRoute.cetus005?.retired);
   const dnEntries = getDnVaultCatalogEntries();
+  let effectiveVaultKey = !SUI_CONFIG.turbosEnabled && vaultKey === 'dn_turbos005'
+    ? 'dn_cetus005'
+    : (!SUI_CONFIG.turbosEnabled && vaultKey === 'turbos005' ? (clmmRetired ? 'dn_cetus005' : 'cetus005') : vaultKey);
+  if (clmmRetired && dnEntries.length > 0 && (!effectiveVaultKey || effectiveVaultKey === 'cetus005' || effectiveVaultKey === 'cetus025')) {
+    effectiveVaultKey = dnEntries[0].key;
+  }
   const matchedDnEntry = effectiveVaultKey
     ? dnEntries.find((e) => e.key === effectiveVaultKey || String(effectiveVaultKey).toLowerCase() === e.objectId.toLowerCase())
     : null;

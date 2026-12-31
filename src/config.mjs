@@ -90,8 +90,10 @@ export const SUI_CONFIG = {
   // Turbos Finance announced an orderly shutdown (Dec 28, 2026; frontend sunset Feb 26, 2027).
   // Both Turbos vaults (`turbos005`, `dn_turbos005`) are drained, hidden from UI, and stopped in the keeper by default.
   turbosEnabled: process.env.TURBOS_VAULTS_ENABLED === 'true',
+  // Legacy unversioned v1-v3 `blusky_vault` (`0x5ec95b86...`) is retired and drained to $0.
+  legacyClmmEnabled: process.env.LEGACY_CLMM_VAULTS_ENABLED === 'true',
 
-  defaultVaultKey: process.env.DEFAULT_VAULT_KEY || 'cetus005',
+  defaultVaultKey: process.env.DEFAULT_VAULT_KEY || 'dn_cetus005',
 
   // Known Core Objects & Coins (Testnet vs Mainnet)
   coins: {
@@ -169,6 +171,7 @@ export function getVaultCatalog(config = SUI_CONFIG) {
       feeRateBps: 500,
       tickSpacing: 10,
       isCoinASui: false,
+      retired: !config.legacyClmmEnabled && pkg.toLowerCase() === '0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a',
       poolId: config.pools.cetus_sui_usdc_tight,
       packageId: pkg,
       callPackageId: callPkg,

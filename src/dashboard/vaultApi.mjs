@@ -152,7 +152,7 @@ export class VaultApiService {
     this.vaultApyCache.set('turbos005', { grossApr: turbosGrossApr, ts: Date.now() });
 
     const availableVaults = [
-      {
+      ...(!catalog.cetus005.retired ? [{
         key: 'cetus005',
         label: catalog.cetus005.label,
         shortLabel: catalog.cetus005.shortLabel,
@@ -164,7 +164,7 @@ export class VaultApiService {
         deployed: Boolean(catalog.cetus005.objectId),
         grossApr: cetus005Gross,
         netApy: calcNet(cetus005Gross)
-      },
+      }] : []),
       ...(SUI_CONFIG.turbosEnabled ? [{
         key: 'turbos005',
         label: catalog.turbos005.label,

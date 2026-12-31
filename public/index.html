@@ -1467,7 +1467,7 @@
             <a class="contract-link" id="secDnCallPkg" href="https://suivision.xyz/package/0x2cc2a5460d6c4207395913c26e551f330133be6f42296a7f9bd3ebfaee39803d" target="_blank" rel="noopener noreferrer">0x2cc2a5...803d ↗</a>
           </div>
           <div class="contract-row">
-            <span style="color: #e2e8f0; font-weight: 600;">CLMM Vault v8 (Legacy · Withdraw-Only)</span>
+            <span style="color: #e2e8f0; font-weight: 600;">CLMM Vault v8 <em style="opacity:0.7;">(Legacy · Retired)</em></span>
             <a class="contract-link" id="secClmmCallPkg" href="https://suivision.xyz/package/0x7fa707f85da96d39f6cb06cacd176b75093e484db8e8bf9317e09e5a1648bd5f" target="_blank" rel="noopener noreferrer">0x7fa707...bd5f ↗</a>
           </div>
           <div class="contract-row">
@@ -1479,7 +1479,7 @@
             <a class="contract-link" id="secDnTurbosVault" href="https://suivision.xyz/object/0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf" target="_blank" rel="noopener noreferrer">0x9ecc1b...5bcf ↗</a>
           </div>
           <div class="contract-row">
-            <span style="color: var(--text-muted);">Cetus 0.05% <em style="opacity:0.7;">(Legacy · Withdraw-Only)</em></span>
+            <span style="color: var(--text-muted);">Cetus 0.05% <em style="opacity:0.7;">(Retired)</em></span>
             <a class="contract-link" id="secCetusVault" href="https://suivision.xyz/object/0xa6ef82cd00e4cbea40bcdbbe2d557590d73dc0c332478ac43ba6e13ea80441ae" target="_blank" rel="noopener noreferrer">0xa6ef82...41ae ↗</a>
           </div>
           <div class="contract-row">
@@ -1579,10 +1579,7 @@
     // State
     let currentWallet = null; // { address, isDemo, walletName, canSign }
     let selectedVaultKey = new URLSearchParams(window.location.search).get('vault') || localStorage.getItem('blusky_selected_vault') || '';
-    if (selectedVaultKey === 'cetus025' || selectedVaultKey === 'turbos005') {
-      selectedVaultKey = 'cetus005';
-      localStorage.setItem('blusky_selected_vault', 'cetus005');
-    } else if (selectedVaultKey === 'dn_turbos005') {
+    if (!selectedVaultKey || selectedVaultKey === 'cetus025' || selectedVaultKey === 'cetus005' || selectedVaultKey === 'turbos005' || selectedVaultKey === 'dn_turbos005') {
       selectedVaultKey = 'dn_cetus005';
       localStorage.setItem('blusky_selected_vault', 'dn_cetus005');
     }
