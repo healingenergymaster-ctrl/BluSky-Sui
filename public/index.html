@@ -1073,7 +1073,7 @@
             <div>
               <div class="panel-title" id="clmmPanelTitle">🎯 Active CLMM Range Monitor</div>
               <div style="font-size: 11px; color: var(--cyan); margin-top: 3px;">
-                🔄 Smart Yield Router: Cetus Gross APR <span id="valCetusApr">250%</span> | Turbos <span id="valTurbosApr">180%</span> (Spread: <span id="valSpreadPct">+70%</span>)
+                🔄 Active CLMM Yield Feed: Cetus 0.05% Gross APR <span id="valCetusApr">250%</span>
               </div>
               <div id="valPositionMeta" style="font-size: 11px; color: var(--text-muted); margin-top: 3px; font-family: 'JetBrains Mono', monospace;">
                 Position NFT: Loading...
@@ -1475,7 +1475,7 @@
             <a class="contract-link" id="secDnCetusVault" href="https://suivision.xyz/object/0x81034d8241192e0e9747ad4dfa660560b2536877502c16df183c42679b9baf51" target="_blank" rel="noopener noreferrer">0x81034d...af51 ↗</a>
           </div>
           <div class="contract-row">
-            <span style="color: var(--text-muted);">DN Turbos 0.05% Vault</span>
+            <span style="color: var(--text-muted);">DN Turbos 0.05% <em style="opacity:0.7;">(Retired)</em></span>
             <a class="contract-link" id="secDnTurbosVault" href="https://suivision.xyz/object/0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf" target="_blank" rel="noopener noreferrer">0x9ecc1b...5bcf ↗</a>
           </div>
           <div class="contract-row">
@@ -1483,7 +1483,7 @@
             <a class="contract-link" id="secCetusVault" href="https://suivision.xyz/object/0xa6ef82cd00e4cbea40bcdbbe2d557590d73dc0c332478ac43ba6e13ea80441ae" target="_blank" rel="noopener noreferrer">0xa6ef82...41ae ↗</a>
           </div>
           <div class="contract-row">
-            <span style="color: var(--text-muted);">Turbos 0.05% Vault</span>
+            <span style="color: var(--text-muted);">Turbos 0.05% <em style="opacity:0.7;">(Retired)</em></span>
             <a class="contract-link" id="secTurbosVault" href="https://suivision.xyz/object/0x08c282087feee1850d6b66c0ceb2e6ad0885a58413d1bd561df19fd851aaac27" target="_blank" rel="noopener noreferrer">0x08c282...ac27 ↗</a>
           </div>
         </div>
@@ -1579,9 +1579,12 @@
     // State
     let currentWallet = null; // { address, isDemo, walletName, canSign }
     let selectedVaultKey = new URLSearchParams(window.location.search).get('vault') || localStorage.getItem('blusky_selected_vault') || '';
-    if (selectedVaultKey === 'cetus025') {
+    if (selectedVaultKey === 'cetus025' || selectedVaultKey === 'turbos005') {
       selectedVaultKey = 'cetus005';
       localStorage.setItem('blusky_selected_vault', 'cetus005');
+    } else if (selectedVaultKey === 'dn_turbos005') {
+      selectedVaultKey = 'dn_cetus005';
+      localStorage.setItem('blusky_selected_vault', 'dn_cetus005');
     }
     let currentNetApyRate = 1.076;
     let currentSharePrice = 1.0000;

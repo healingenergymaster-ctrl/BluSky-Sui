@@ -396,7 +396,7 @@ export class PositionMonitor {
     const ownerAddress = this.wallet.getAddress();
     const isLiveMode = SUI_CONFIG.executionMode === 'LIVE';
     const catalog = getVaultCatalog();
-    const activeVaults = Object.values(catalog).filter((v) => v.objectId && v.operatorCap);
+    const activeVaults = Object.values(catalog).filter((v) => v.objectId && v.operatorCap && !v.retired);
 
     if (isLiveMode && activeVaults.length > 0) {
       const results = [];
@@ -417,11 +417,13 @@ export class PositionMonitor {
       const primaryAnalysis = preferred.analysis;
       const cetusAnalysis = results.find((r) => r.vaultCfg.dex === 'cetus')?.analysis
         || await this.cetusService.analyzePosition(catalog.cetus005.poolId, -71280, -69060, '0x_cetus_bench', simulatedPrice);
-      const turbosAnalysis = results.find((r) => r.vaultCfg.dex === 'turbos')?.analysis
-        || await this.turbosService.analyzePosition(catalog.turbos005.poolId, -73200, -71200, '0x_turbos_bench', simulatedPrice);
+      const turbosAnalysis = SUI_CONFIG.turbosEnabled
+        ? (results.find((r) => r.vaultCfg.dex === 'turbos')?.analysis
+          || await this.turbosService.analyzePosition(catalog.turbos005.poolId, -73200, -71200, '0x_turbos_bench', simulatedPrice))
+        : null;
 
       const cetusApr = cetusAnalysis.metrics ? cetusAnalysis.metrics.grossApr : 250.0;
-      const turbosApr = turbosAnalysis.metrics ? turbosAnalysis.metrics.grossApr : 180.0;
+      const turbosApr = turbosAnalysis?.metrics ? turbosAnalysis.metrics.grossApr : 0;
       const yieldRouting = this.evaluateYieldRouting(cetusApr, turbosApr);
 
       let hedgeReport = null;
@@ -725,15 +727,19 @@ export class PositionMonitor {
       ownerAddress,
       operatorGas
     });
-    this.dnTurbosVaultStatus = await this._evaluateSingleDnVault({
-      vaultKey: 'dn_turbos005',
-      dex: 'turbos',
-      dnCfg: turbosCfg,
-      builder: this.dnTurbosVaultBuilder,
-      isLiveMode,
-      ownerAddress,
-      operatorGas
-    });
+    if (SUI_CONFIG.turbosEnabled) {
+      this.dnTurbosVaultStatus = await this._evaluateSingleDnVault({
+        vaultKey: 'dn_turbos005',
+        dex: 'turbos',
+        dnCfg: turbosCfg,
+        builder: this.dnTurbosVaultBuilder,
+        isLiveMode,
+        ownerAddress,
+        operatorGas
+      });
+    } else {
+      this.dnTurbosVaultStatus = null;
+    }
     this.dnVaults = {
       ...(this.dnVaultStatus ? { dn_cetus005: this.dnVaultStatus } : {}),
       ...(this.dnTurbosVaultStatus ? { dn_turbos005: this.dnTurbosVaultStatus } : {})

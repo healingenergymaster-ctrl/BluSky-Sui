@@ -87,7 +87,11 @@ export const SUI_CONFIG = {
     operatorLowGasSui: Number(process.env.OPERATOR_LOW_GAS_SUI || 2.0)
   },
 
-  defaultVaultKey: process.env.DEFAULT_VAULT_KEY || (process.env.CETUS005_VAULT_OBJECT_ID ? 'cetus005' : (process.env.TURBOS005_VAULT_OBJECT_ID ? 'turbos005' : 'cetus005')),
+  // Turbos Finance announced an orderly shutdown (Dec 28, 2026; frontend sunset Feb 26, 2027).
+  // Both Turbos vaults (`turbos005`, `dn_turbos005`) are drained, hidden from UI, and stopped in the keeper by default.
+  turbosEnabled: process.env.TURBOS_VAULTS_ENABLED === 'true',
+
+  defaultVaultKey: process.env.DEFAULT_VAULT_KEY || 'cetus005',
 
   // Known Core Objects & Coins (Testnet vs Mainnet)
   coins: {
@@ -182,6 +186,7 @@ export function getVaultCatalog(config = SUI_CONFIG) {
       feeRateBps: 500,
       tickSpacing: 10,
       isCoinASui: true,
+      retired: !config.turbosEnabled,
       poolId: config.pools.turbos_sui_usdc,
       packageId: pkg,
       callPackageId: callPkg,
@@ -198,7 +203,7 @@ export function getDnVaultCatalogEntry(config = SUI_CONFIG) {
   const objectId = process.env.DN_CETUS_VAULT_OBJECT_ID || config.dnVault?.cetusVaultId || '';
   const poolId = process.env.DN_CETUS_POOL_ID || config.dnVault?.cetusPoolId || config.pools.cetus_sui_usdc_tight;
   if (!pkgId || !objectId) return null;
-  const hasTurbosDn = Boolean(process.env.DN_TURBOS_VAULT_OBJECT_ID || config.dnVault?.turbosVaultId);
+  const hasTurbosDn = Boolean(config.turbosEnabled && (process.env.DN_TURBOS_VAULT_OBJECT_ID || config.dnVault?.turbosVaultId));
   return {
     key: 'dn_cetus005',
     label: 'Delta-Neutral (NAVI + Cetus 0.05%)',
@@ -249,22 +254,22 @@ export function getDnTurbosVaultCatalogEntry(config = SUI_CONFIG) {
 export function getDnVaultCatalogEntries(config = SUI_CONFIG) {
   return [
     getDnVaultCatalogEntry(config),
-    getDnTurbosVaultCatalogEntry(config)
+    config.turbosEnabled ? getDnTurbosVaultCatalogEntry(config) : null
   ].filter(Boolean);
 }
 
 export function resolveVaultConfig(vaultKeyOrId = null, config = SUI_CONFIG) {
   const catalog = getVaultCatalog(config);
-  if (vaultKeyOrId && catalog[vaultKeyOrId]) {
+  if (vaultKeyOrId && catalog[vaultKeyOrId] && !catalog[vaultKeyOrId].retired) {
     return catalog[vaultKeyOrId];
   }
   if (vaultKeyOrId) {
     const byId = Object.values(catalog).find(
-      (v) => v.objectId && v.objectId.toLowerCase() === String(vaultKeyOrId).toLowerCase()
+      (v) => !v.retired && v.objectId && v.objectId.toLowerCase() === String(vaultKeyOrId).toLowerCase()
     );
     if (byId) return byId;
   }
-  const preferredKey = process.env.DEFAULT_VAULT_KEY
-    || (catalog.cetus005.objectId ? 'cetus005' : (catalog.turbos005.objectId ? 'turbos005' : 'cetus005'));
-  return catalog[preferredKey] || catalog.cetus005;
+  const preferredKey = process.env.DEFAULT_VAULT_KEY || 'cetus005';
+  const resolved = catalog[preferredKey];
+  return (resolved && !resolved.retired) ? resolved : catalog.cetus005;
 }

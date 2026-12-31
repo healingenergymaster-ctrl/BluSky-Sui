@@ -457,9 +457,11 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
       null,
       { skipFees: true }
     ).catch(() => null),
-    turbosService.getDynamicApr(SUI_CONFIG.strategy.targetBandWidthPct || 10, true, {
-      poolId: turbosPoolIdForApr
-    }).catch(() => ({ grossApr: 0, feeApr: 0, rewardApr: 0 }))
+    SUI_CONFIG.turbosEnabled
+      ? turbosService.getDynamicApr(SUI_CONFIG.strategy.targetBandWidthPct || 10, true, {
+          poolId: turbosPoolIdForApr
+        }).catch(() => ({ grossApr: 0, feeApr: 0, rewardApr: 0 }))
+      : Promise.resolve({ grossApr: 0, feeApr: 0, rewardApr: 0 })
   ]);
 
   const snap = dnData?.snapshot;
@@ -528,7 +530,7 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
       grossApr: cetus005Gross,
       netApy: cetus005Net
     },
-    {
+    ...(SUI_CONFIG.turbosEnabled ? [{
       key: 'turbos005',
       label: catalog.turbos005.label,
       shortLabel: catalog.turbos005.shortLabel,
@@ -540,7 +542,7 @@ async function buildDnVaultDashboardState(userAddress = null, bypassCache = fals
       deployed: Boolean(catalog.turbos005.objectId),
       grossApr: turbos005Gross,
       netApy: turbos005Net
-    }
+    }] : [])
   ].filter(Boolean);
 
   const totalSharesNum = Number(snap.totalShares || '0');
@@ -1064,9 +1066,12 @@ function resolveScenarioPrice(livePrice, scenario) {
 }
 
 async function getLiveState(userAddress = null, vaultKey = null, bypassCache = false) {
+  const effectiveVaultKey = !SUI_CONFIG.turbosEnabled && vaultKey === 'dn_turbos005'
+    ? 'dn_cetus005'
+    : (!SUI_CONFIG.turbosEnabled && vaultKey === 'turbos005' ? 'cetus005' : vaultKey);
   const dnEntries = getDnVaultCatalogEntries();
-  const matchedDnEntry = vaultKey
-    ? dnEntries.find((e) => e.key === vaultKey || String(vaultKey).toLowerCase() === e.objectId.toLowerCase())
+  const matchedDnEntry = effectiveVaultKey
+    ? dnEntries.find((e) => e.key === effectiveVaultKey || String(effectiveVaultKey).toLowerCase() === e.objectId.toLowerCase())
     : null;
   if (matchedDnEntry) {
     const dnCacheKey = `${matchedDnEntry.key}:${String(userAddress || '').toLowerCase()}:${currentScenario}`;
@@ -1091,7 +1096,7 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
     return refreshDn();
   }
 
-  const { vaultConfig, dexService } = getVaultRuntime(vaultKey);
+  const { vaultConfig, dexService } = getVaultRuntime(effectiveVaultKey);
   const cacheKey = `${vaultConfig.key}:${String(userAddress || '').toLowerCase()}:${currentScenario}`;
   const cached = !bypassCache ? statusCache.get(cacheKey) : null;
   const ageMs = cached ? (Date.now() - cached.ts) : Infinity;
@@ -1131,7 +1136,7 @@ async function getLiveState(userAddress = null, vaultKey = null, bypassCache = f
 
   const catalog = getVaultCatalog();
   const siblingVaults = (currentScenario === 'normal' && SUI_CONFIG.executionMode === 'LIVE')
-    ? Object.values(catalog).filter((v) => v?.objectId && v.key !== vaultConfig.key && /^0x[0-9a-fA-F]{32,64}$/.test(v.objectId))
+    ? Object.values(catalog).filter((v) => v?.objectId && !v.retired && v.key !== vaultConfig.key && /^0x[0-9a-fA-F]{32,64}$/.test(v.objectId))
     : [];
 
   // 1. Run CLMM analysis (reusing preloaded pool/position), sibling vault snapshots, accrued fees, and recent Bluefin fills in parallel

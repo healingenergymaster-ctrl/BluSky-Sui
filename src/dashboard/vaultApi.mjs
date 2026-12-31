@@ -81,9 +81,11 @@ export class VaultApiService {
       vaultSnapshot
         ? Promise.resolve(null)
         : this.vaultService.getVaultMetrics(resolvedVault.objectId || '0x_blusky_sui_usdc_vault', currentPrice),
-      providedTurbosAnalysis?.apr
-        ? Promise.resolve({ ...providedTurbosAnalysis.apr, feeRateBps: providedTurbosAnalysis.pool?.fee || 500, poolStats: { volume24hUsd: providedTurbosAnalysis.metrics?.volume24hUsd, liquidityUsd: providedTurbosAnalysis.metrics?.liquidityUsd, source: providedTurbosAnalysis.metrics?.volumeSource } })
-        : defaultTurbosService.getDynamicApr(bandWidthPct, true, { poolId: turbosPoolId }),
+      !SUI_CONFIG.turbosEnabled
+        ? Promise.resolve({ grossApr: 0, feeApr: 0, rewardApr: 0, poolStats: {} })
+        : (providedTurbosAnalysis?.apr
+          ? Promise.resolve({ ...providedTurbosAnalysis.apr, feeRateBps: providedTurbosAnalysis.pool?.fee || 500, poolStats: { volume24hUsd: providedTurbosAnalysis.metrics?.volume24hUsd, liquidityUsd: providedTurbosAnalysis.metrics?.liquidityUsd, source: providedTurbosAnalysis.metrics?.volumeSource } })
+          : defaultTurbosService.getDynamicApr(bandWidthPct, true, { poolId: turbosPoolId })),
       hedgingEnabled ? fetchLivePerpFundingRate() : Promise.resolve({ rate8h: 0, rate8hPct: 0, annualizedApr: 0, source: 'Disabled (CLMM-Only)' }),
       providedCetusAnalysis
         ? Promise.resolve(providedCetusAnalysis)
@@ -163,7 +165,7 @@ export class VaultApiService {
         grossApr: cetus005Gross,
         netApy: calcNet(cetus005Gross)
       },
-      {
+      ...(SUI_CONFIG.turbosEnabled ? [{
         key: 'turbos005',
         label: catalog.turbos005.label,
         shortLabel: catalog.turbos005.shortLabel,
@@ -175,7 +177,7 @@ export class VaultApiService {
         deployed: Boolean(catalog.turbos005.objectId),
         grossApr: turbosGrossApr,
         netApy: calcNet(turbosGrossApr)
-      }
+      }] : [])
     ];
 
     return {
