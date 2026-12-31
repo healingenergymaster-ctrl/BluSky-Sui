@@ -17,7 +17,7 @@ const rootDir = path.resolve(__dirname, '..');
 
 dotenv.config({ path: path.join(rootDir, '.env'), override: true });
 
-const TARGET_VERSION = 5n;
+const TARGET_VERSION = 8n;
 
 function decodeU64(bcsObj) {
   if (!bcsObj) return 0n;

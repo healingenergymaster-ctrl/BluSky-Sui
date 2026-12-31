@@ -1664,6 +1664,13 @@ const server = http.createServer(async (req, res) => {
       const amountUsdc = parseFloat(payload.amountUsdc || payload.amount || 0);
       const vaultKey = payload.vault || payload.vaultKey || payload.vaultId;
       const { vaultConfig, dexService, builder } = getVaultRuntime(vaultKey);
+      if (vaultConfig.packageId?.toLowerCase() === '0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a') {
+        sendJson(res, 400, {
+          success: false,
+          error: 'Legacy CLMM vault is withdraw-only (deprecating unversioned v1-v3 package). Please withdraw remaining funds or deposit into the Delta-Neutral vault (dn_cetus005).'
+        });
+        return;
+      }
       const vaultSnapshot = await dexService.getVaultSnapshot(vaultConfig.objectId);
       if (!vaultSnapshot) throw new Error(`Could not load live state for vault ${vaultConfig.label}`);
 

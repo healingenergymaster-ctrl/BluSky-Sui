@@ -4,7 +4,7 @@
 
 BluSky-Sui is a non-custodial concentrated liquidity and **100% on-chain delta-neutral yield protocol** built natively for the **Sui Network**. Using **Programmable Transaction Blocks (PTBs)**, **Mysticeti sub-second finality**, and the **Move 2024 object model**, BluSky-Sui manages active `0.05%` SUI/USDC positions across **Cetus Protocol** and **Turbos Finance**, offering both **CLMM-Only Vaults** and **Self-Funded NAVI Protocol Borrow-Hedged Delta-Neutral Vaults** with zero off-chain perp counterparty risk.
 
-> **Security Status:** **`blusky_dn_vault` v4** (`0x7e52b0...c2af`) and **`blusky_vault` v7** (`0x1b5a91...c7ad`) are live on Sui Mainnet with **108/108** passing Move unit & adversarial tests (**51/51** in `move_dn`, **57/57** in `move`, 0 warnings). Two internal pre-audit security reviews have been completed and fully remediated: [SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md) (Dec 2026 — 7/7 fixed) and [SECURITY_AUDIT_INDEPENDENT.md](SECURITY_AUDIT_INDEPENDENT.md) (Nov 2026 Pre-Audit Adversarial Review — 15/15 fixed). An **independent third-party security audit** is scheduled prior to lifting public TVL caps (currently capped at **$2,500 per Delta-Neutral vault**).
+> **Security Status:** **`blusky_dn_vault` v5** (`0x2cc2a5...803d`, `CURRENT_VERSION = 5` — all v1–v4 bytecode permanently locked out on-chain) is live on Sui Mainnet with **108/108** passing Move unit & adversarial tests (**51/51** in `move_dn`, **57/57** in `move`, 0 warnings). Two internal pre-audit security reviews have been completed and fully remediated: [SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md) (Dec 2026 — 7/7 fixed) and [SECURITY_AUDIT_INDEPENDENT.md](SECURITY_AUDIT_INDEPENDENT.md) (Nov 2026 Pre-Audit Adversarial Review — 15/15 fixed). An **independent third-party security audit** is scheduled prior to lifting public TVL caps (currently capped at **$2,500 per Delta-Neutral vault**).
 
 ---
 
@@ -31,11 +31,11 @@ BluSky-Sui is a non-custodial concentrated liquidity and **100% on-chain delta-n
 | Component | Package / Object ID |
 | :--- | :--- |
 | **`blusky_dn_vault` Original Type Pkg (`DN_VAULT_PACKAGE_ID`)** | `0xa7c9f7f6dc248fabaf34b592c438c7573ca98775a2b5f3441b81d3322d26abe7` |
-| **`blusky_dn_vault` v4 Call Pkg (`DN_VAULT_CALL_PACKAGE_ID`)** | `0x7e52b0553bc7a8fba3d33f03f1f5d6254b25719f71afc81c89ab5e322f15c2af` |
+| **`blusky_dn_vault` v5 Call Pkg (`DN_VAULT_CALL_PACKAGE_ID`)** | `0x2cc2a5460d6c4207395913c26e551f330133be6f42296a7f9bd3ebfaee39803d` |
 | **DN Cetus `0.05%` Vault (`dn_cetus005`)** | `0x81034d8241192e0e9747ad4dfa660560b2536877502c16df183c42679b9baf51` |
-| **DN Turbos `0.05%` Vault (`dn_turbos005`)** | `0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf` |
-| **`blusky_vault` Original Type Pkg (`VAULT_PACKAGE_ID`)** | `0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a` |
-| **`blusky_vault` v7 Call Pkg (`VAULT_CALL_PACKAGE_ID`)** | `0x1b5a912a94e43257b4e31427f5500e2746a900c1903eba2bee849dbd565bc7ad` |
+| **DN Turbos `0.05%` Vault (`dn_turbos005`, Retired & Paused)** | `0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf` |
+| **`blusky_vault` Original Type Pkg (`VAULT_PACKAGE_ID`, Legacy)** | `0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a` |
+| **`blusky_vault` v8 Call Pkg (`VAULT_CALL_PACKAGE_ID`, Legacy)** | `0x7fa707f85da96d39f6cb06cacd176b75093e484db8e8bf9317e09e5a1648bd5f` |
 | **CLMM Cetus `0.05%` Vault (`cetus005`)** | `0xa6ef82cd00e4cbea40bcdbbe2d557590d73dc0c332478ac43ba6e13ea80441ae` |
 | **CLMM Turbos `0.05%` Vault (`turbos005`)** | `0x08c282087feee1850d6b66c0ceb2e6ad0885a58413d1bd561df19fd851aaac27` |
 | **Protocol Fee Treasury (`@bluskysui` / `bluskysui.sui`)** | `0xa81ad397c3aadae2ddcfde5cef96aa21d4f445c918f8d819c5ea757aafa8f6db` |

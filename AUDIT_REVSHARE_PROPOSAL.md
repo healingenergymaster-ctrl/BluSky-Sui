@@ -2,7 +2,7 @@
 
 **Protocol:** BluSky-Sui ([app.bluskysui.xyz](https://app.bluskysui.xyz) · [Security & Audits](https://app.bluskysui.xyz/#security)) — 100% On-Chain Delta-Neutral CLMM Vaults on Sui  
 **Stack:** Move 2024 · NAVI Protocol + Cetus CLMM (0.05%)  
-**Status:** Live Sui Mainnet Pilot (**`blusky_dn_vault` v4** & **`blusky_vault` v7**, `$2,500` safety caps, **108/108** Move unit & adversarial tests passing, 0 warnings)  
+**Status:** Live Sui Mainnet Pilot (**`blusky_dn_vault` v5**, `CURRENT_VERSION = 5` with v1–v4 permanently locked out on-chain, `$2,500` safety caps, **51/51** `move_dn` tests passing, 0 warnings)  
 **Pre-Audit Prep:** Two internal security reviews completed and 100% remediated ([SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md) — 7/7 fixed; [SECURITY_AUDIT_INDEPENDENT.md](SECURITY_AUDIT_INDEPENDENT.md) — 15/15 fixed)  
 **Goal:** Engage a respected independent Sui Move security researcher or boutique audit firm for a **public, signed security audit report** (commit-pinned + fix review) compensated via a **verifiable on-chain capped share of protocol fee revenue**.
 
@@ -21,9 +21,9 @@ Following Turbos Finance's Dec 28, 2026 wind-down announcement (frontend sunset 
 | *Optional Add-On* | `move/sources/vault.move` (v7) | *1,613* | *1,994* | Automated CLMM-only vault (`cetus005`, value-guarded & strict-custody rebalances, `57/57` tests) |
 
 **Live Mainnet Proofs (already deployed & tested end-to-end):**
-- **`blusky_dn_vault` v4 (`callPackageId`):** `0x7e52b0553bc7a8fba3d33f03f1f5d6254b25719f71afc81c89ab5e322f15c2af` (Original Type Anchor: `0xa7c9f7f6dc248fabaf34b592c438c7573ca98775a2b5f3441b81d3322d26abe7`)
-- **Live Active `DnCetusVault` (`dn_cetus005`):** `0x81034d8241192e0e9747ad4dfa660560b2536877502c16df183c42679b9baf51`
-- **Retired `DnTurbosVault` (`dn_turbos005`, paused on-chain):** `0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf`
+- **`blusky_dn_vault` v5 (`callPackageId`):** `0x2cc2a5460d6c4207395913c26e551f330133be6f42296a7f9bd3ebfaee39803d` (Original Type Anchor: `0xa7c9f7f6dc248fabaf34b592c438c7573ca98775a2b5f3441b81d3322d26abe7` — `assert_version` enforced from v1; v1–v4 verified aborted with `EWrongVersion` on Mainnet)
+- **Live Active `DnCetusVault` (`dn_cetus005`, `version = 5`):** `0x81034d8241192e0e9747ad4dfa660560b2536877502c16df183c42679b9baf51`
+- **Retired `DnTurbosVault` (`dn_turbos005`, `version = 5`, paused on-chain):** `0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf`
 - **`blusky_vault` v7 (`callPackageId`):** `0x1b5a912a94e43257b4e31427f5500e2746a900c1903eba2bee849dbd565bc7ad` (Anchor: `0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a`)
 - **Security & Audits Page:** `https://app.bluskysui.xyz/#security`
 - **Automated Move test suites:** **108/108 passing** (**51/51** in `move_dn` + **57/57** in `move`, zero compiler warnings).

@@ -94,7 +94,7 @@ module blusky_vault::vault {
     const MAX_FEE_BPS: u64 = 2500; // Maximum allowed performance fee: 25.0%
     const DEFAULT_FEE_BPS: u64 = 1000; // 10.0% performance fee on trading profits
     const MINIMUM_LIQUIDITY: u64 = 1000; // Minimum liquidity burned permanently on first deposit
-    const CURRENT_VERSION: u64 = 5;
+    const CURRENT_VERSION: u64 = 8;
     const E18: u256 = 1_000_000_000_000_000_000;
     const MAX_REBALANCE_LOSS_BPS: u64 = 200; // Max 2.0% value drop permitted across checked Cetus rebalance
     const MIN_PERMISSIONLESS_HARVEST_RAW: u64 = 10; // Prevents 1..9 raw-unit 0%-fee dodging on permissionless harvest

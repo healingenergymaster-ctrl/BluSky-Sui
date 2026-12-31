@@ -49,7 +49,7 @@ module blusky_dn_vault::dn_core {
     const EDustHarvest: u64 = 126;
 
     // --- Protocol Constants ---
-    const CURRENT_VERSION: u64 = 2;
+    const CURRENT_VERSION: u64 = 5;
     const RAY: u256 = 1_000_000_000_000_000_000_000_000_000; // 1e27 (NAVI Health Factor scale)
     const E18: u256 = 1_000_000_000_000_000_000;
     const BPS_DENOM: u256 = 10_000;
