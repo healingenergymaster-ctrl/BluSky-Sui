@@ -1310,4 +1310,132 @@ module blusky_dn_vault::dn_vault_tests {
         teardown_env(env, admin_cap, op_cap);
         ts::end(scenario);
     }
+
+    // v6: Personal / Allowlist Mode blocks unauthorized depositor (abort 127 = EUnauthorizedSender)
+    #[test]
+    #[expected_failure(abort_code = 127, location = blusky_dn_vault::dn_core)]
+    fun test_v6_allowlist_blocks_unauthorized_deposit() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (env, share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            dn_cetus::add_allowed_address(&mut vault, &admin_cap, ALICE);
+            dn_cetus::set_access_restricted(&mut vault, &admin_cap, true);
+            assert!(dn_cetus::is_access_restricted(&vault), 1030);
+            assert!(dn_cetus::is_address_allowed(&vault, ALICE), 1031);
+            assert!(!dn_cetus::is_address_allowed(&vault, ATTACKER), 1032);
+            ts::return_shared(vault);
+        };
+
+        // ATTACKER is not allowlisted -> must abort with EUnauthorizedSender (127)
+        let (env, share_atk) = do_deposit(&mut scenario, ATTACKER, env, 100_000_000, 0);
+
+        transfer::public_transfer(share_atk, ATTACKER);
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(env, admin_cap, op_cap);
+        ts::end(scenario);
+    }
+
+    // v6: Personal / Allowlist Mode blocks unauthorized permissionless harvest (abort 127)
+    #[test]
+    #[expected_failure(abort_code = 127, location = blusky_dn_vault::dn_core)]
+    fun test_v6_allowlist_blocks_unauthorized_harvest() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (mut env, share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            dn_cetus::add_allowed_address(&mut vault, &admin_cap, ALICE);
+            dn_cetus::set_access_restricted(&mut vault, &admin_cap, true);
+            ts::return_shared(vault);
+        };
+
+        cetus_pool::add_fees_for_testing(
+            &mut env.cetus_pool,
+            balance::create_for_testing<USDC>(50_000),
+            balance::zero<SUI_TOK>(),
+        );
+
+        let TestEnv {
+            cetus_cfg, mut cetus_pool, mut navi_storage, navi_oracle,
+            mut navi_usdc_pool, mut navi_sui_pool, mut navi_inc_v2, mut navi_inc_v3, clock
+        } = env;
+        ts::next_tx(&mut scenario, ATTACKER);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            dn_cetus::harvest_and_supply_fees(
+                &mut vault, &cetus_cfg, &mut cetus_pool,
+                &mut navi_storage, &navi_oracle, &mut navi_usdc_pool, &mut navi_sui_pool,
+                &mut navi_inc_v2, &mut navi_inc_v3, &clock, ts::ctx(&mut scenario),
+            );
+            ts::return_shared(vault);
+        };
+
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(
+            TestEnv { cetus_cfg, cetus_pool, navi_storage, navi_oracle, navi_usdc_pool, navi_sui_pool, navi_inc_v2, navi_inc_v3, clock },
+            admin_cap,
+            op_cap,
+        );
+        ts::end(scenario);
+    }
+
+    // v6: Allowlisted user deposits & withdraws cleanly; adding BOB grants access; removing / reopening works
+    #[test]
+    fun test_v6_allowlist_add_remove_and_reopen_public() {
+        let mut scenario = ts::begin(ADMIN);
+        let (env, admin_cap, op_cap) = setup_env(&mut scenario, 500, 0, 5_000_000_000);
+        let (env, share_seed) = do_seed(&mut scenario, env, &op_cap, 300_000_000);
+
+        ts::next_tx(&mut scenario, ADMIN);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            dn_cetus::add_allowed_address(&mut vault, &admin_cap, ALICE);
+            dn_cetus::set_access_restricted(&mut vault, &admin_cap, true);
+            assert!(dn_cetus::is_access_restricted(&vault), 1040);
+            assert!(dn_cetus::is_address_allowed(&vault, ALICE), 1041);
+            assert!(!dn_cetus::is_address_allowed(&vault, BOB), 1042);
+            ts::return_shared(vault);
+        };
+
+        // ALICE succeeds while restricted
+        let (env, share_alice) = do_deposit(&mut scenario, ALICE, env, 100_000_000, 0);
+        let (env, out_alice) = do_withdraw(&mut scenario, ALICE, env, share_alice, 0);
+        assert!(coin::value(&out_alice) > 95_000_000, 1043);
+        coin::burn_for_testing(out_alice);
+
+        // Admin adds BOB -> BOB can now deposit & withdraw cleanly
+        ts::next_tx(&mut scenario, ADMIN);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            dn_cetus::add_allowed_address(&mut vault, &admin_cap, BOB);
+            assert!(dn_cetus::is_address_allowed(&vault, BOB), 1044);
+            ts::return_shared(vault);
+        };
+        let (env, share_bob) = do_deposit(&mut scenario, BOB, env, 100_000_000, 0);
+        let (env, out_bob) = do_withdraw(&mut scenario, BOB, env, share_bob, 0);
+        coin::burn_for_testing(out_bob);
+
+        // Admin removes BOB, then re-opens public mode -> BOB allowed again when unrestricted
+        ts::next_tx(&mut scenario, ADMIN);
+        {
+            let mut vault = ts::take_shared<DnCetusVault<USDC, SUI_TOK>>(&scenario);
+            dn_cetus::remove_allowed_address(&mut vault, &admin_cap, BOB);
+            assert!(!dn_cetus::is_address_allowlisted(&vault, BOB), 1045);
+            assert!(!dn_cetus::is_address_allowed(&vault, BOB), 1046);
+            dn_cetus::set_access_restricted(&mut vault, &admin_cap, false);
+            assert!(!dn_cetus::is_access_restricted(&vault), 1047);
+            assert!(dn_cetus::is_address_allowed(&vault, BOB), 1048);
+            ts::return_shared(vault);
+        };
+
+        transfer::public_transfer(share_seed, ADMIN);
+        teardown_env(env, admin_cap, op_cap);
+        ts::end(scenario);
+    }
 }

@@ -4,7 +4,7 @@
 
 BluSky-Sui is a non-custodial concentrated liquidity and **100% on-chain delta-neutral yield protocol** built natively for the **Sui Network**. Using **Programmable Transaction Blocks (PTBs)**, **Mysticeti sub-second finality**, and the **Move 2024 object model**, BluSky-Sui manages active `0.05%` SUI/USDC positions across **Cetus Protocol** and **Turbos Finance**, offering both **CLMM-Only Vaults** and **Self-Funded NAVI Protocol Borrow-Hedged Delta-Neutral Vaults** with zero off-chain perp counterparty risk.
 
-> **Security Status:** **`blusky_dn_vault` v5** (`0x2cc2a5...803d`, `CURRENT_VERSION = 5` — all v1–v4 bytecode permanently locked out on-chain) is live on Sui Mainnet with **108/108** passing Move unit & adversarial tests (**51/51** in `move_dn`, **57/57** in `move`, 0 warnings). Two internal pre-audit security reviews have been completed and fully remediated: [SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md) (Dec 2026 — 7/7 fixed) and [SECURITY_AUDIT_INDEPENDENT.md](SECURITY_AUDIT_INDEPENDENT.md) (Nov 2026 Pre-Audit Adversarial Review — 15/15 fixed). An **independent third-party security audit** is scheduled prior to lifting public TVL caps (currently capped at **$2,500 per Delta-Neutral vault**).
+> **Security Status:** **`blusky_dn_vault` v6** (`0x63585b...dcd4`, `CURRENT_VERSION = 6` — all v1–v5 bytecode permanently locked out on-chain, plus on-chain multi-address allowlist / Private Vault Mode) is live on Sui Mainnet with **111/111** passing Move unit & adversarial tests (**54/54** in `move_dn`, **57/57** in `move`, 0 warnings). Two internal pre-audit security reviews have been completed and fully remediated: [SECURITY_AUDIT_V4.md](SECURITY_AUDIT_V4.md) (Dec 2026 — 7/7 fixed) and [SECURITY_AUDIT_INDEPENDENT.md](SECURITY_AUDIT_INDEPENDENT.md) (Nov 2026 Pre-Audit Adversarial Review — 15/15 fixed). An **independent third-party security audit** is scheduled prior to opening public access and lifting TVL caps.
 
 ---
 
@@ -31,7 +31,7 @@ BluSky-Sui is a non-custodial concentrated liquidity and **100% on-chain delta-n
 | Component | Package / Object ID |
 | :--- | :--- |
 | **`blusky_dn_vault` Original Type Pkg (`DN_VAULT_PACKAGE_ID`)** | `0xa7c9f7f6dc248fabaf34b592c438c7573ca98775a2b5f3441b81d3322d26abe7` |
-| **`blusky_dn_vault` v5 Call Pkg (`DN_VAULT_CALL_PACKAGE_ID`)** | `0x2cc2a5460d6c4207395913c26e551f330133be6f42296a7f9bd3ebfaee39803d` |
+| **`blusky_dn_vault` v6 Call Pkg (`DN_VAULT_CALL_PACKAGE_ID`)** | `0x63585b58b771bfce2cd2177834798695a9ee3a780c3fa334dbf3068fb171dcd4` |
 | **DN Cetus `0.05%` Vault (`dn_cetus005`)** | `0x81034d8241192e0e9747ad4dfa660560b2536877502c16df183c42679b9baf51` |
 | **DN Turbos `0.05%` Vault (`dn_turbos005`, Retired & Paused)** | `0x9ecc1b37900f8abba193ed84ddcfc627a942eef0a28a50a4a884c94e63e35bcf` |
 | **`blusky_vault` Original Type Pkg (`VAULT_PACKAGE_ID`, Legacy)** | `0x5ec95b86aec0b1b3b3277383713ee1815a49303b16216d90688dbda5c8cb710a` |

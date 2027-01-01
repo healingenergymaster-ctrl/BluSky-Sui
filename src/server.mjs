@@ -1469,6 +1469,16 @@ const server = http.createServer(async (req, res) => {
       });
       const vaultId = payload.vaultId || runtime.cfg.vaultObjectId;
       if (!userAddress) throw new Error('Missing userAddress');
+      if (typeof runtime.builder.getAccessControlStatus === 'function') {
+        const ac = await runtime.builder.getAccessControlStatus(vaultId, userAddress).catch(() => null);
+        if (ac?.accessRestricted && !ac.isAllowed) {
+          sendJson(res, 403, {
+            success: false,
+            error: `🔒 Private Allowlist Mode is active on this vault. Wallet ${userAddress.slice(0, 8)}...${userAddress.slice(-4)} is not on the allowlist.`
+          });
+          return;
+        }
+      }
       const ptbResult = await runtime.builder.buildDepositUsdcTx({
         userAddress,
         vaultId,

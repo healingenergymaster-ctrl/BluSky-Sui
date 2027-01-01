@@ -458,6 +458,7 @@ module blusky_dn_vault::dn_turbos {
         ctx: &mut TxContext,
     ): DnVaultShare<QuoteCoin, BaseCoin> {
         dn_core::assert_version(&vault.core);
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         dn_core::assert_not_paused(&vault.core);
         assert_pinned_turbos(vault, turbos_pool, turbos_positions, turbos_versioned);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
@@ -681,6 +682,7 @@ module blusky_dn_vault::dn_turbos {
         ctx: &mut TxContext,
     ): Coin<QuoteCoin> {
         dn_core::assert_version(&vault.core);
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         assert_pinned_turbos(vault, turbos_pool, turbos_positions, turbos_versioned);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
@@ -934,6 +936,7 @@ module blusky_dn_vault::dn_turbos {
         ctx: &mut TxContext,
     ): (Coin<QuoteCoin>, Coin<BaseCoin>) {
         dn_core::assert_version(&vault.core);
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         assert_pinned_turbos(vault, turbos_pool, turbos_positions, turbos_versioned);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
@@ -1704,6 +1707,7 @@ module blusky_dn_vault::dn_turbos {
         ctx: &mut TxContext,
     ) {
         dn_core::assert_version(&vault.core);
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         assert_pinned_turbos(vault, turbos_pool, turbos_positions, turbos_versioned);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
@@ -1903,6 +1907,7 @@ module blusky_dn_vault::dn_turbos {
         ctx: &mut TxContext,
     ) {
         dn_core::assert_version(&vault.core);
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         assert_pinned_turbos(vault, turbos_pool, turbos_positions, turbos_versioned);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
@@ -2055,6 +2060,7 @@ module blusky_dn_vault::dn_turbos {
         donation: Coin<QuoteCoin>,
         ctx: &TxContext,
     ) {
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         dn_core::donate_yield_quote_internal(&mut vault.core, donation, ctx);
     }
 
@@ -2118,6 +2124,50 @@ module blusky_dn_vault::dn_turbos {
         vault: &DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
     ): u64 {
         dn_core::min_operator_cooldown_ms(&vault.id)
+    }
+
+    public fun set_access_restricted<QuoteCoin, BaseCoin, FeeType>(
+        vault: &mut DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+        cap: &DnAdminCap,
+        restricted: bool,
+    ) {
+        dn_core::set_access_restricted_internal(&mut vault.id, &vault.core, cap, restricted);
+    }
+
+    public fun add_allowed_address<QuoteCoin, BaseCoin, FeeType>(
+        vault: &mut DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+        cap: &DnAdminCap,
+        addr: address,
+    ) {
+        dn_core::add_allowed_address_internal(&mut vault.id, &vault.core, cap, addr);
+    }
+
+    public fun remove_allowed_address<QuoteCoin, BaseCoin, FeeType>(
+        vault: &mut DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+        cap: &DnAdminCap,
+        addr: address,
+    ) {
+        dn_core::remove_allowed_address_internal(&mut vault.id, &vault.core, cap, addr);
+    }
+
+    public fun is_access_restricted<QuoteCoin, BaseCoin, FeeType>(
+        vault: &DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+    ): bool {
+        dn_core::is_access_restricted(&vault.id)
+    }
+
+    public fun is_address_allowed<QuoteCoin, BaseCoin, FeeType>(
+        vault: &DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+        addr: address,
+    ): bool {
+        dn_core::is_address_allowed(&vault.id, addr)
+    }
+
+    public fun is_address_allowlisted<QuoteCoin, BaseCoin, FeeType>(
+        vault: &DnTurbosVault<QuoteCoin, BaseCoin, FeeType>,
+        addr: address,
+    ): bool {
+        dn_core::is_address_allowlisted(&vault.id, addr)
     }
 
     public fun migrate_version<QuoteCoin, BaseCoin, FeeType>(

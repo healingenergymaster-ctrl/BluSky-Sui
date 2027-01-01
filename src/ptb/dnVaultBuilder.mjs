@@ -123,9 +123,10 @@ export class DnVaultPtbBuilder {
     const lowerTick = u32ToSignedTick(j.lower_tick);
     const upperTick = u32ToSignedTick(j.upper_tick);
 
-    const [pool, naviRates] = await Promise.all([
+    const [pool, naviRates, accessControl] = await Promise.all([
       this.cetusService.getPool(cetusPoolId),
-      this.naviService.fetchLivePoolRates()
+      this.naviService.fetchLivePoolRates(),
+      this.getAccessControlStatus(vaultId).catch(() => ({ accessRestricted: false, allowlistCount: 0 }))
     ]);
 
     let naviPos = {
@@ -288,6 +289,7 @@ export class DnVaultPtbBuilder {
       navPerShareUsd: Math.round(navPerShareUsd * 1000000) / 1000000,
       grossAssetsUsd: Math.round(grossAssetsUsd * 10000) / 10000,
       maxTvlUsdc,
+      accessRestricted: Boolean(accessControl?.accessRestricted),
       targetLtvBps,
       performanceFeeBps: Number(core.performance_fee_bps || 1000),
       operatorEpoch: Number(core.operator_epoch || 1),
@@ -898,6 +900,124 @@ export class DnVaultPtbBuilder {
         tx.object(vaultId),
         tx.object(adminCapId),
         tx.pure.bool(Boolean(paused))
+      ]
+    });
+    return tx;
+  }
+
+  /**
+   * Reads on-chain Personal / Allowlist access control dynamic fields for a DnCetusVault.
+   */
+  async getAccessControlStatus(vaultId = getDnVaultConfig().vaultObjectId, checkAddress = null) {
+    if (!vaultId) return { accessRestricted: false, isAllowlisted: false, isAllowed: true };
+    const normCheck = checkAddress ? String(checkAddress).toLowerCase() : null;
+    try {
+      const q = `
+        query($id: SuiAddress!) {
+          object(address: $id) {
+            dynamicFields(first: 50) {
+              nodes {
+                name { type { repr } json }
+                value { ... on MoveValue { json } }
+              }
+            }
+          }
+        }
+      `;
+      const r = await fetch('https://graphql.mainnet.sui.io/graphql', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ query: q, variables: { id: vaultId } })
+      });
+      const data = await r.json();
+      const nodes = data?.data?.object?.dynamicFields?.nodes || [];
+      let accessRestricted = false;
+      const allowlisted = new Set();
+      for (const n of nodes) {
+        const typeRepr = String(n?.name?.type?.repr || '');
+        if (typeRepr.includes('AccessRestrictedKey')) {
+          accessRestricted = Boolean(n?.value?.json);
+        } else if (typeRepr.includes('AllowedAddressKey')) {
+          const addr = n?.name?.json?.addr;
+          if (addr) allowlisted.add(String(addr).toLowerCase());
+        }
+      }
+      const isAllowlisted = normCheck ? allowlisted.has(normCheck) : false;
+      return {
+        accessRestricted,
+        allowlistCount: allowlisted.size,
+        isAllowlisted,
+        isAllowed: !accessRestricted || isAllowlisted
+      };
+    } catch {
+      return { accessRestricted: false, allowlistCount: 0, isAllowlisted: false, isAllowed: true };
+    }
+  }
+
+  buildSetAccessRestrictedTx({
+    adminAddress,
+    vaultId = getDnVaultConfig().vaultObjectId,
+    adminCapId = getDnVaultConfig().adminCapId,
+    restricted,
+    packageId,
+    callPackageId
+  }) {
+    const p = this._resolvePackages({ packageId, callPackageId });
+    const tx = new Transaction();
+    tx.setSender(adminAddress);
+    tx.moveCall({
+      target: `${p.callPackageId}::dn_cetus::set_access_restricted`,
+      typeArguments: [p.quoteCoinType, p.baseCoinType],
+      arguments: [
+        tx.object(vaultId),
+        tx.object(adminCapId),
+        tx.pure.bool(Boolean(restricted))
+      ]
+    });
+    return tx;
+  }
+
+  buildAddAllowedAddressTx({
+    adminAddress,
+    vaultId = getDnVaultConfig().vaultObjectId,
+    adminCapId = getDnVaultConfig().adminCapId,
+    allowedAddress,
+    packageId,
+    callPackageId
+  }) {
+    const p = this._resolvePackages({ packageId, callPackageId });
+    const tx = new Transaction();
+    tx.setSender(adminAddress);
+    tx.moveCall({
+      target: `${p.callPackageId}::dn_cetus::add_allowed_address`,
+      typeArguments: [p.quoteCoinType, p.baseCoinType],
+      arguments: [
+        tx.object(vaultId),
+        tx.object(adminCapId),
+        tx.pure.address(allowedAddress)
+      ]
+    });
+    return tx;
+  }
+
+  buildRemoveAllowedAddressTx({
+    adminAddress,
+    vaultId = getDnVaultConfig().vaultObjectId,
+    adminCapId = getDnVaultConfig().adminCapId,
+    allowedAddress,
+    packageId,
+    callPackageId
+  }) {
+    const p = this._resolvePackages({ packageId, callPackageId });
+    const tx = new Transaction();
+    tx.setSender(adminAddress);
+    tx.moveCall({
+      target: `${p.callPackageId}::dn_cetus::remove_allowed_address`,
+      typeArguments: [p.quoteCoinType, p.baseCoinType],
+      arguments: [
+        tx.object(vaultId),
+        tx.object(adminCapId),
+        tx.pure.address(allowedAddress)
       ]
     });
     return tx;

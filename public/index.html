@@ -1463,8 +1463,8 @@
         <div class="security-section-title">Verified Sui Mainnet Contracts</div>
         <div class="contract-grid" id="securityContractGrid">
           <div class="contract-row">
-            <span style="color: #e2e8f0; font-weight: 600;">DN Vault v5 (Call Pkg · v1–v4 Locked)</span>
-            <a class="contract-link" id="secDnCallPkg" href="https://suivision.xyz/package/0x2cc2a5460d6c4207395913c26e551f330133be6f42296a7f9bd3ebfaee39803d" target="_blank" rel="noopener noreferrer">0x2cc2a5...803d ↗</a>
+            <span style="color: #e2e8f0; font-weight: 600;">DN Vault v6 (Call Pkg · v1–v5 Locked)</span>
+            <a class="contract-link" id="secDnCallPkg" href="https://suivision.xyz/package/0x63585b58b771bfce2cd2177834798695a9ee3a780c3fa334dbf3068fb171dcd4" target="_blank" rel="noopener noreferrer">0x63585b...dcd4 ↗</a>
           </div>
           <div class="contract-row">
             <span style="color: #e2e8f0; font-weight: 600;">CLMM Vault v8 <em style="opacity:0.7;">(Legacy · Retired)</em></span>
@@ -1856,7 +1856,9 @@
 
       const dnTitleEl = document.getElementById('dnPanelTitle');
       if (dnTitleEl) {
-        dnTitleEl.textContent = `🛡️ On-Chain Delta-Neutral Vault (NAVI + ${dnDexLabel} 0.05%)`;
+        dnTitleEl.textContent = snap.accessRestricted
+          ? `🔒 Private Allowlist · Delta-Neutral Vault (NAVI + ${dnDexLabel} 0.05%)`
+          : `🛡️ On-Chain Delta-Neutral Vault (NAVI + ${dnDexLabel} 0.05%)`;
       }
       const dnSpotTitleEl = document.getElementById('dnSpotDeltaTitle');
       if (dnSpotTitleEl) {

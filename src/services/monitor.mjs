@@ -966,9 +966,10 @@ export class PositionMonitor {
                     vaultId: dnCfg.vaultObjectId,
                     ...poolOverride
                   });
-                  const sim = await grpcClient.simulateTransaction({
+                  const probeGrpc = this.cetusService.getGrpcClient();
+                  const sim = await probeGrpc.simulateTransaction({
                     transaction: probeTx,
-                    checksEnabled: false,
+                    checksEnabled: true,
                     include: { events: true }
                   });
                   const simRec = sim.$kind === 'Transaction' ? sim.Transaction : sim.FailedTransaction;

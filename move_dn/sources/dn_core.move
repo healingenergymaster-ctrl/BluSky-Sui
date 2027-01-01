@@ -47,9 +47,10 @@ module blusky_dn_vault::dn_core {
     const EInvalidDecimals: u64 = 124;
     const ECooldownActive: u64 = 125;
     const EDustHarvest: u64 = 126;
+    const EUnauthorizedSender: u64 = 127;
 
     // --- Protocol Constants ---
-    const CURRENT_VERSION: u64 = 5;
+    const CURRENT_VERSION: u64 = 6;
     const RAY: u256 = 1_000_000_000_000_000_000_000_000_000; // 1e27 (NAVI Health Factor scale)
     const E18: u256 = 1_000_000_000_000_000_000;
     const BPS_DENOM: u256 = 10_000;
@@ -84,8 +85,21 @@ module blusky_dn_vault::dn_core {
     // --- Upgrade-Safe Dynamic Field Keys (Stored on Vault UID) ---
     public struct LastOperatorActionMsKey has copy, drop, store {}
     public struct MinOperatorCooldownMsKey has copy, drop, store {}
+    public struct AccessRestrictedKey has copy, drop, store {}
+    public struct AllowedAddressKey has copy, drop, store { addr: address }
 
     // --- Events ---
+    public struct AccessRestrictionUpdatedEvent has copy, drop {
+        vault_id: ID,
+        restricted: bool,
+    }
+
+    public struct AllowedAddressUpdatedEvent has copy, drop {
+        vault_id: ID,
+        addr: address,
+        allowed: bool,
+    }
+
     public struct ProtocolFeeClaimedEvent has copy, drop {
         vault_id: ID,
         treasury: address,
@@ -1138,6 +1152,91 @@ module blusky_dn_vault::dn_core {
         } else {
             df::add(vault_uid, MinOperatorCooldownMsKey {}, cooldown_ms);
         };
+    }
+
+    // =========================================================================
+    // Personal / Allowlist Access Control (Upgrade-Safe Dynamic Fields on Vault UID)
+    // =========================================================================
+
+    public(package) fun is_access_restricted(vault_uid: &UID): bool {
+        if (df::exists(vault_uid, AccessRestrictedKey {})) {
+            *df::borrow<AccessRestrictedKey, bool>(vault_uid, AccessRestrictedKey {})
+        } else {
+            false
+        }
+    }
+
+    public(package) fun is_address_allowlisted(vault_uid: &UID, addr: address): bool {
+        df::exists(vault_uid, AllowedAddressKey { addr })
+    }
+
+    public(package) fun is_address_allowed(vault_uid: &UID, addr: address): bool {
+        !is_access_restricted(vault_uid) || is_address_allowlisted(vault_uid, addr)
+    }
+
+    public(package) fun assert_sender_allowed(vault_uid: &UID, ctx: &TxContext) {
+        if (is_access_restricted(vault_uid)) {
+            assert!(is_address_allowlisted(vault_uid, tx_context::sender(ctx)), EUnauthorizedSender);
+        };
+    }
+
+    public(package) fun set_access_restricted_internal<QuoteCoin, BaseCoin>(
+        vault_uid: &mut UID,
+        core: &DnCoreState<QuoteCoin, BaseCoin>,
+        cap: &DnAdminCap,
+        restricted: bool,
+    ) {
+        assert_admin(core, cap);
+        assert_version(core);
+        if (df::exists(vault_uid, AccessRestrictedKey {})) {
+            let slot = df::borrow_mut<AccessRestrictedKey, bool>(vault_uid, AccessRestrictedKey {});
+            *slot = restricted;
+        } else {
+            df::add(vault_uid, AccessRestrictedKey {}, restricted);
+        };
+        event::emit(AccessRestrictionUpdatedEvent {
+            vault_id: core.vault_id,
+            restricted,
+        });
+    }
+
+    public(package) fun add_allowed_address_internal<QuoteCoin, BaseCoin>(
+        vault_uid: &mut UID,
+        core: &DnCoreState<QuoteCoin, BaseCoin>,
+        cap: &DnAdminCap,
+        addr: address,
+    ) {
+        assert_admin(core, cap);
+        assert_version(core);
+        assert!(addr != @0x0, EInvalidConfig);
+        let key = AllowedAddressKey { addr };
+        if (!df::exists(vault_uid, key)) {
+            df::add(vault_uid, key, true);
+        };
+        event::emit(AllowedAddressUpdatedEvent {
+            vault_id: core.vault_id,
+            addr,
+            allowed: true,
+        });
+    }
+
+    public(package) fun remove_allowed_address_internal<QuoteCoin, BaseCoin>(
+        vault_uid: &mut UID,
+        core: &DnCoreState<QuoteCoin, BaseCoin>,
+        cap: &DnAdminCap,
+        addr: address,
+    ) {
+        assert_admin(core, cap);
+        assert_version(core);
+        let key = AllowedAddressKey { addr };
+        if (df::exists(vault_uid, key)) {
+            let _: bool = df::remove(vault_uid, key);
+        };
+        event::emit(AllowedAddressUpdatedEvent {
+            vault_id: core.vault_id,
+            addr,
+            allowed: false,
+        });
     }
 
     // =========================================================================

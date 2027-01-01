@@ -14,6 +14,10 @@
 //   node scripts/deploy_dn_vault_mainnet.mjs --set-max-tvl 2500 [--dex turbos] [--dry-run]
 //   node scripts/deploy_dn_vault_mainnet.mjs --pause|--unpause [--dex turbos] [--dry-run]
 //   node scripts/deploy_dn_vault_mainnet.mjs --claim-fees [--dex turbos] [--dry-run]
+//   node scripts/deploy_dn_vault_mainnet.mjs --restrict-access true|false [--dry-run]
+//   node scripts/deploy_dn_vault_mainnet.mjs --allow-address 0x... [--dry-run]
+//   node scripts/deploy_dn_vault_mainnet.mjs --disallow-address 0x... [--dry-run]
+//   node scripts/deploy_dn_vault_mainnet.mjs --check-allowed 0x...
 
 import fs from 'fs';
 import path from 'path';
@@ -603,6 +607,68 @@ async function runClaimFees({ dex, dryRun, sender, keypair, grpcClient, builder 
   return simulateAndMaybeExecute({ tx, label: `claim_protocol_fees(${dex})`, gasBudget: 50_000_000, dryRun, keypair, grpcClient });
 }
 
+async function runSetAccessRestricted({ dex, restricted, dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = dex === 'turbos' ? getDnTurbosVaultConfig() : getDnVaultConfig();
+  if (!cfg.vaultObjectId || !cfg.adminCapId || !cfg.callPackageId) {
+    throw new Error(`DN ${dex.toUpperCase()} vaultObjectId, adminCapId, and DN_VAULT_CALL_PACKAGE_ID must be set`);
+  }
+  console.log(`🔒 Setting access_restricted=${restricted} on ${dex} vault ${cfg.vaultObjectId}...`);
+  const tx = builder.buildSetAccessRestrictedTx({
+    adminAddress: sender,
+    vaultId: cfg.vaultObjectId,
+    adminCapId: cfg.adminCapId,
+    restricted,
+    packageId: cfg.packageId,
+    callPackageId: cfg.callPackageId
+  });
+  return simulateAndMaybeExecute({ tx, label: `set_access_restricted(${dex}, ${restricted})`, gasBudget: 50_000_000, dryRun, keypair, grpcClient });
+}
+
+async function runAllowAddress({ dex, addr, allow, dryRun, sender, keypair, grpcClient, builder }) {
+  const cfg = dex === 'turbos' ? getDnTurbosVaultConfig() : getDnVaultConfig();
+  if (!cfg.vaultObjectId || !cfg.adminCapId || !cfg.callPackageId) {
+    throw new Error(`DN ${dex.toUpperCase()} vaultObjectId, adminCapId, and DN_VAULT_CALL_PACKAGE_ID must be set`);
+  }
+  const normalized = normalizeSuiObjectId(addr);
+  console.log(`${allow ? '✅ Adding' : '🚫 Removing'} ${normalized} ${allow ? 'to' : 'from'} ${dex} vault ${cfg.vaultObjectId} allowlist...`);
+  const tx = allow
+    ? builder.buildAddAllowedAddressTx({
+        adminAddress: sender,
+        vaultId: cfg.vaultObjectId,
+        adminCapId: cfg.adminCapId,
+        allowedAddress: normalized,
+        packageId: cfg.packageId,
+        callPackageId: cfg.callPackageId
+      })
+    : builder.buildRemoveAllowedAddressTx({
+        adminAddress: sender,
+        vaultId: cfg.vaultObjectId,
+        adminCapId: cfg.adminCapId,
+        allowedAddress: normalized,
+        packageId: cfg.packageId,
+        callPackageId: cfg.callPackageId
+      });
+  return simulateAndMaybeExecute({
+    tx,
+    label: `${allow ? 'add' : 'remove'}_allowed_address(${dex}, ${normalized.slice(0, 10)})`,
+    gasBudget: 50_000_000,
+    dryRun,
+    keypair,
+    grpcClient
+  });
+}
+
+async function runCheckAllowed({ dex, addr, builder }) {
+  const cfg = dex === 'turbos' ? getDnTurbosVaultConfig() : getDnVaultConfig();
+  const normalized = normalizeSuiObjectId(addr);
+  const status = await builder.getAccessControlStatus(cfg.vaultObjectId, normalized);
+  console.log(`🔍 Access control status on ${dex} vault ${cfg.vaultObjectId}:`);
+  console.log(`   accessRestricted: ${status.accessRestricted}`);
+  console.log(`   address:          ${normalized}`);
+  console.log(`   isAllowlisted:    ${status.isAllowlisted}`);
+  console.log(`   isAllowedNow:     ${status.isAllowed}`);
+}
+
 async function main() {
   const dex = String(getArgValue('--dex', 'cetus')).toLowerCase() === 'turbos' ? 'turbos' : 'cetus';
   const doPublish = hasFlag('--publish');
@@ -615,17 +681,21 @@ async function main() {
   const doPause = hasFlag('--pause');
   const doUnpause = hasFlag('--unpause');
   const doClaimFees = hasFlag('--claim-fees');
+  const doRestrictAccess = hasFlag('--restrict-access');
+  const allowAddrArg = getArgValue('--allow-address', null);
+  const disallowAddrArg = getArgValue('--disallow-address', null);
+  const checkAllowedArg = getArgValue('--check-allowed', null);
   const doCreate = hasFlag('--create-vault');
   const doSeed = hasFlag('--seed');
   if (doPause && doUnpause) throw new Error('Cannot pass both --pause and --unpause');
-  const anyAction = doPublish || doUpgrade || doMigrate || doRebalance || doRehedge || doHarvest || doSetMaxTvl || doPause || doUnpause || doClaimFees || doCreate || doSeed;
+  const anyAction = doPublish || doUpgrade || doMigrate || doRebalance || doRehedge || doHarvest || doSetMaxTvl || doPause || doUnpause || doClaimFees || doRestrictAccess || Boolean(allowAddrArg) || Boolean(disallowAddrArg) || Boolean(checkAllowedArg) || doCreate || doSeed;
   const dryRun = hasFlag('--dry-run') || !anyAction;
 
   const wallet = new WalletManager(process.env.SUI_PRIVATE_KEY);
   const sender = wallet.isConfigured()
     ? wallet.getAddress()
     : '0xda645b2de6938a7160a6ea31419059d9240f3fab038abc41e1a41fc99c660d33';
-  if (!dryRun && !wallet.isConfigured()) {
+  if (!dryRun && !checkAllowedArg && !wallet.isConfigured()) {
     throw new Error('SUI_PRIVATE_KEY must be configured in .env for live execution');
   }
   const keypair = wallet.isConfigured() ? wallet.getKeypair() : null;
@@ -643,6 +713,24 @@ async function main() {
   }
   if (doMigrate) {
     await runMigrate({ dex, dryRun, sender, keypair, grpcClient, builder });
+  }
+  if (allowAddrArg) {
+    for (const a of String(allowAddrArg).split(',').map((s) => s.trim()).filter(Boolean)) {
+      await runAllowAddress({ dex, addr: a, allow: true, dryRun, sender, keypair, grpcClient, builder });
+    }
+  }
+  if (disallowAddrArg) {
+    for (const a of String(disallowAddrArg).split(',').map((s) => s.trim()).filter(Boolean)) {
+      await runAllowAddress({ dex, addr: a, allow: false, dryRun, sender, keypair, grpcClient, builder });
+    }
+  }
+  if (doRestrictAccess) {
+    const val = String(getArgValue('--restrict-access', 'true')).toLowerCase();
+    const restricted = !(val === 'false' || val === '0' || val === 'off' || val === 'public');
+    await runSetAccessRestricted({ dex, restricted, dryRun, sender, keypair, grpcClient, builder });
+  }
+  if (checkAllowedArg) {
+    await runCheckAllowed({ dex, addr: checkAllowedArg, builder });
   }
   if (doRebalance) {
     await runRebalance({ dex, dryRun, sender, keypair, grpcClient, builder });

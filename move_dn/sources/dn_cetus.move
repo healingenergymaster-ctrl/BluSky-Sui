@@ -412,6 +412,7 @@ module blusky_dn_vault::dn_cetus {
         ctx: &mut TxContext,
     ): DnVaultShare<QuoteCoin, BaseCoin> {
         dn_core::assert_version(&vault.core);
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         dn_core::assert_not_paused(&vault.core);
         assert_pinned_cetus(vault, cetus_config, cetus_pool);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
@@ -616,6 +617,7 @@ module blusky_dn_vault::dn_cetus {
         ctx: &mut TxContext,
     ): Coin<QuoteCoin> {
         dn_core::assert_version(&vault.core);
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         assert_pinned_cetus(vault, cetus_config, cetus_pool);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
@@ -866,6 +868,7 @@ module blusky_dn_vault::dn_cetus {
         ctx: &mut TxContext,
     ): (Coin<QuoteCoin>, Coin<BaseCoin>) {
         dn_core::assert_version(&vault.core);
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         assert_pinned_cetus(vault, cetus_config, cetus_pool);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
@@ -1585,6 +1588,7 @@ module blusky_dn_vault::dn_cetus {
         ctx: &mut TxContext,
     ) {
         dn_core::assert_version(&vault.core);
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         assert_pinned_cetus(vault, cetus_config, cetus_pool);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
@@ -1771,6 +1775,7 @@ module blusky_dn_vault::dn_cetus {
         ctx: &mut TxContext,
     ) {
         dn_core::assert_version(&vault.core);
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         assert_pinned_cetus(vault, cetus_config, cetus_pool);
         dn_core::assert_pinned_navi(&vault.core, navi_storage, navi_price_oracle, navi_quote_pool, navi_base_pool);
         assert!(option::is_some(&vault.position), EPositionNotInitialized);
@@ -1874,6 +1879,7 @@ module blusky_dn_vault::dn_cetus {
         donation: Coin<QuoteCoin>,
         ctx: &TxContext,
     ) {
+        dn_core::assert_sender_allowed(&vault.id, ctx);
         dn_core::donate_yield_quote_internal(&mut vault.core, donation, ctx);
     }
 
@@ -1938,6 +1944,50 @@ module blusky_dn_vault::dn_cetus {
         vault: &DnCetusVault<QuoteCoin, BaseCoin>,
     ): u64 {
         dn_core::min_operator_cooldown_ms(&vault.id)
+    }
+
+    public fun set_access_restricted<QuoteCoin, BaseCoin>(
+        vault: &mut DnCetusVault<QuoteCoin, BaseCoin>,
+        cap: &DnAdminCap,
+        restricted: bool,
+    ) {
+        dn_core::set_access_restricted_internal(&mut vault.id, &vault.core, cap, restricted);
+    }
+
+    public fun add_allowed_address<QuoteCoin, BaseCoin>(
+        vault: &mut DnCetusVault<QuoteCoin, BaseCoin>,
+        cap: &DnAdminCap,
+        addr: address,
+    ) {
+        dn_core::add_allowed_address_internal(&mut vault.id, &vault.core, cap, addr);
+    }
+
+    public fun remove_allowed_address<QuoteCoin, BaseCoin>(
+        vault: &mut DnCetusVault<QuoteCoin, BaseCoin>,
+        cap: &DnAdminCap,
+        addr: address,
+    ) {
+        dn_core::remove_allowed_address_internal(&mut vault.id, &vault.core, cap, addr);
+    }
+
+    public fun is_access_restricted<QuoteCoin, BaseCoin>(
+        vault: &DnCetusVault<QuoteCoin, BaseCoin>,
+    ): bool {
+        dn_core::is_access_restricted(&vault.id)
+    }
+
+    public fun is_address_allowed<QuoteCoin, BaseCoin>(
+        vault: &DnCetusVault<QuoteCoin, BaseCoin>,
+        addr: address,
+    ): bool {
+        dn_core::is_address_allowed(&vault.id, addr)
+    }
+
+    public fun is_address_allowlisted<QuoteCoin, BaseCoin>(
+        vault: &DnCetusVault<QuoteCoin, BaseCoin>,
+        addr: address,
+    ): bool {
+        dn_core::is_address_allowlisted(&vault.id, addr)
     }
 
     /// Collects accrued Cetus CLMM rewarder emissions (e.g. CETUS) on the active position
