@@ -952,11 +952,12 @@
       <div class="header-actions">
         <div class="badge badge-network" id="networkBadge">● Sui Mainnet</div>
         <div class="badge badge-sim" id="execModeBadge">⏳ Loading Mode...</div>
-        <button type="button" class="badge badge-audit" id="securityStatusBadge" onclick="openSecurityModal()" title="View Security &amp; Audit Reports, live verified Mainnet Move packages (blusky_dn_vault v4 &amp; blusky_vault v7), and on-chain safety invariants.">🛡️ Security &amp; Audits · 108/108 Tests (External Audit Pending)</button>
+        <button type="button" class="badge badge-audit" id="securityStatusBadge" onclick="openSecurityModal()" title="View Security &amp; Audit Reports, live verified Mainnet Move package (blusky_dn_vault v6), and on-chain safety invariants.">🛡️ Security &amp; Audits · 111/111 Tests (External Audit Pending)</button>
         <!-- Wallet Connect / Status Button -->
         <button id="walletBtn" class="wallet-btn" onclick="openWalletModal()">
           <span>👛 Connect Sui Wallet</span>
         </button>
+        <div class="badge" id="privateAllowlistBadge" style="display: none; background: rgba(245, 158, 11, 0.14); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.38);" title="On-chain allowlist enforced on blusky_dn_vault v6 — only allowlisted addresses can deposit, withdraw, or harvest.">🔒 Private Allowlist</div>
       </div>
     </header>
 
@@ -1859,6 +1860,10 @@
         dnTitleEl.textContent = snap.accessRestricted
           ? `🔒 Private Allowlist · Delta-Neutral Vault (NAVI + ${dnDexLabel} 0.05%)`
           : `🛡️ On-Chain Delta-Neutral Vault (NAVI + ${dnDexLabel} 0.05%)`;
+      }
+      const privBadgeEl = document.getElementById('privateAllowlistBadge');
+      if (privBadgeEl) {
+        privBadgeEl.style.display = snap.accessRestricted ? 'inline-flex' : 'none';
       }
       const dnSpotTitleEl = document.getElementById('dnSpotDeltaTitle');
       if (dnSpotTitleEl) {
